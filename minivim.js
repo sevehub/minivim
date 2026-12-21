@@ -32,9 +32,74 @@ const T = {
 // ---------------------------------------------------------------- helpers
 const cur = () => S.lines[S.cy];
 const firstNB = () => cur().search(/\S|$/);
-let BIG = false;   // true while a WORD motion (W B E gE) runs: every non-blank counts as one class
-const cls = (c) => (/\s/.test(c) ? 0 : BIG || /\w/.test(c) ? 1 : 2);
 const shortCwd = () => path.basename(T.cwd) || T.cwd;
+
+class Chars {
+  static cls(c, big = false) { return (/\s/.test(c) ? 0 : big || /\w/.test(c) ? 1 : 2); }
+}
+
+class Words {
+  static next(L, y, x, big = false) {
+    const cls = (c) => Chars.cls(c, big);
+    let l = L[y];
+    if (x < l.length) { const k = cls(l[x]); if (k) while (x < l.length && cls(l[x]) === k) x++; }
+    for (;;) {
+      while (x < l.length && cls(l[x]) === 0) x++;
+      if (x < l.length) return [y, x];
+      if (y >= L.length - 1) return [y, l.length];
+      y++; x = 0; l = L[y];
+      if (l.length === 0) return [y, 0];
+    }
+  }
+
+  static prev(L, y, x, big = false) {
+    const cls = (c) => Chars.cls(c, big);
+    for (;;) {
+      if (x === 0) {
+        if (y === 0) return [0, 0];
+        y--; x = L[y].length;
+        if (x === 0) return [y, 0];
+      }
+      x--;
+      const l = L[y];
+      if (cls(l[x]) === 0) continue;
+      const k = cls(l[x]);
+      while (x > 0 && cls(l[x - 1]) === k) x--;
+      return [y, x];
+    }
+  }
+
+  static end(L, y, x, big = false) {
+    const cls = (c) => Chars.cls(c, big);
+    x++;
+    for (;;) {
+      const l = L[y];
+      while (x < l.length && cls(l[x]) === 0) x++;
+      if (x < l.length) break;
+      if (y >= L.length - 1) return [y, Math.max(0, l.length - 1)];
+      y++; x = 0;
+    }
+    const l = L[y], k = cls(l[x]);
+    while (x + 1 < l.length && cls(l[x + 1]) === k) x++;
+    return [y, x];
+  }
+
+  static prevEnd(L, y, x, big = false) {
+    const cls = (c) => Chars.cls(c, big);
+    let l = L[y];
+    if (x < l.length && cls(l[x]) !== 0) { const k = cls(l[x]); while (x >= 0 && cls(l[x]) === k) x--; }
+    for (;;) {
+      if (x < 0) {
+        if (y === 0) return [0, 0];
+        y--; l = L[y]; x = l.length - 1;
+        if (x < 0) return [y, 0];
+        continue;
+      }
+      if (cls(l[x]) !== 0) return [y, x];
+      x--;
+    }
+  }
+}
 
 function clamp() {
   S.cy = Math.max(0, Math.min(S.lines.length - 1, S.cy));
@@ -264,92 +329,103 @@ function readFile(y, f) {
 }
 
 // ---------------------------------------------------------------- motions
-function nextWord(y, x) {
-  let l = S.lines[y];
-  if (x < l.length) { const k = cls(l[x]); if (k) while (x < l.length && cls(l[x]) === k) x++; }
-  for (;;) {
-    while (x < l.length && cls(l[x]) === 0) x++;
-    if (x < l.length) return [y, x];
-    if (y >= S.lines.length - 1) return [y, l.length];
-    y++; x = 0; l = S.lines[y];
-    if (l.length === 0) return [y, 0];
-  }
-}
-
-function prevWord(y, x) {
-  for (;;) {
-    if (x === 0) {
-      if (y === 0) return [0, 0];
-      y--; x = S.lines[y].length;
-      if (x === 0) return [y, 0];
+class Motions {
+  // returns {y, x, lw?, inc?, keep?} or null
+  static resolve(k, n, raw, ctx, big = false) {
+    const { lines: L, y, x, want, lastFind } = ctx;
+    switch (k) {
+      case 'h': case 'LEFT': case 'BS': return { y, x: Math.max(0, x - n) };
+      case 'l': case 'RIGHT': case ' ': return { y, x: Math.min(L[y].length, x + n) };
+      case 'j': case 'DOWN': return { y: Math.min(L.length - 1, y + n), x: want, lw: true, keep: true };
+      case 'k': case 'UP': return { y: Math.max(0, y - n), x: want, lw: true, keep: true };
+      case 'C-d': return { y: Math.min(L.length - 1, y + 10), x: want, lw: true, keep: true };
+      case 'C-u': return { y: Math.max(0, y - 10), x: want, lw: true, keep: true };
+      case '0': case 'HOME': return { y, x: 0 };
+      case '^': return { y, x: L[y].search(/\S|$/) };
+      case '$': case 'END': return { y, x: Math.max(0, L[y].length - 1), inc: true };
+      case 'w': { let p = [y, x]; for (let i = 0; i < n; i++) p = Words.next(L, p[0], p[1], big); return { y: p[0], x: p[1] }; }
+      case 'b': { let p = [y, x]; for (let i = 0; i < n; i++) p = Words.prev(L, p[0], p[1], big); return { y: p[0], x: p[1] }; }
+      case 'e': { let p = [y, x]; for (let i = 0; i < n; i++) p = Words.end(L, p[0], p[1], big); return { y: p[0], x: p[1], inc: true }; }
+      case 'G': { const ty = raw ? Math.min(L.length - 1, raw - 1) : L.length - 1; return { y: ty, x: L[ty].search(/\S|$/), lw: true }; }
+      case 'gg': { const ty = raw ? Math.min(L.length - 1, raw - 1) : 0; return { y: ty, x: L[ty].search(/\S|$/), lw: true }; }
+      case '}': return Motions.paragraph(L, y, 1, n);
+      case '{': return Motions.paragraph(L, y, -1, n);
+      case '%': return Motions.matchMotion(L, y, x);
+      case 'W': case 'B': case 'E': return Motions.resolve(k.toLowerCase(), n, raw, ctx, true);
+      case 'ge': case 'gE': {
+        let p = [y, x]; for (let i = 0; i < n; i++) p = Words.prevEnd(L, p[0], p[1], k === 'gE'); return { y: p[0], x: p[1], inc: true };
+      }
+      case 'g_': { const ty = Math.min(L.length - 1, y + n - 1); let e = L[ty].length - 1; while (e > 0 && /\s/.test(L[ty][e])) e--; return { y: ty, x: Math.max(0, e), inc: true }; }
+      case 'gj': return Motions.resolve('j', n, raw, ctx, big);
+      case 'gk': return Motions.resolve('k', n, raw, ctx, big);
+      case 'g0': return Motions.resolve('0', n, raw, ctx, big);
+      case 'g^': return Motions.resolve('^', n, raw, ctx, big);
+      case 'g$': return Motions.resolve('$', n, raw, ctx, big);
+      case '_': case '+': case '-': {
+        const ty = Math.max(0, Math.min(L.length - 1, k === '-' ? y - n : k === '+' ? y + n : y + n - 1));
+        return { y: ty, x: L[ty].search(/\S|$/), lw: true };
+      }
+      case ';': return lastFind ? Motions.findChar(L, y, x, lastFind.t, lastFind.ch, n, true) : null;
+      case ',': return lastFind ? Motions.findChar(L, y, x, { f: 'F', F: 'f', t: 'T', T: 't' }[lastFind.t], lastFind.ch, n, true) : null;
+      default: return k.length === 3 && k[0] === '@' ? Motions.findChar(L, y, x, k[1], k[2], n, false) : null;   // '@' + f/F/t/T + char
     }
-    x--;
-    const l = S.lines[y];
-    if (cls(l[x]) === 0) continue;
-    const k = cls(l[x]);
-    while (x > 0 && cls(l[x - 1]) === k) x--;
-    return [y, x];
   }
-}
 
-function endWord(y, x) {
-  const L = S.lines; x++;
-  for (;;) {
+  static findChar(L, y, x0, k, ch, n, rep) {
+    const l = L[y], fwd = k === 'f' || k === 't';
+    let x = x0;
+    if (rep && (k === 't' || k === 'T')) x += fwd ? 1 : -1;
+    for (let i = 0; i < n; i++) {
+      x = fwd ? l.indexOf(ch, x + 1) : (x > 0 ? l.lastIndexOf(ch, x - 1) : -1);
+      if (x < 0) return null;
+    }
+    if (k === 't') x--; else if (k === 'T') x++;
+    return { y, x, inc: fwd };
+  }
+
+  static paragraph(L, y0, dir, n) {
+    const last = L.length - 1, blank = (i) => L[i].trim() === '';
+    const inb = (v) => v >= 0 && v <= last;
+    let y = y0;
+    for (let i = 0; i < n; i++) {
+      while (inb(y + dir) && blank(y)) y += dir;
+      while (inb(y + dir) && !blank(y)) y += dir;
+    }
+    if (dir > 0 && y === last && !blank(y)) return { y, x: L[y].length };
+    return { y, x: 0 };
+  }
+
+  static matchBracket(L, y, x) {
+    const c = L[y][x];
+    const open = { '(': ')', '[': ']', '{': '}' }, close = { ')': '(', ']': '[', '}': '{' };
+    const fwd = c in open, a = fwd ? c : close[c], b = fwd ? open[c] : c, d = fwd ? 1 : -1;
+    let depth = 0, py = y, px = x;
+    for (;;) {
+      px += d;
+      while (px < 0 || px >= L[py].length) {
+        py += d;
+        if (py < 0 || py >= L.length) return null;
+        px = fwd ? 0 : L[py].length - 1;
+      }
+      const ch = L[py][px];
+      if (ch === (fwd ? a : b)) depth++;
+      else if (ch === (fwd ? b : a)) { if (depth === 0) return { y: py, x: px }; depth--; }
+    }
+  }
+
+  static matchMotion(L, y, x) {
     const l = L[y];
-    while (x < l.length && cls(l[x]) === 0) x++;
-    if (x < l.length) break;
-    if (y >= L.length - 1) return [y, Math.max(0, l.length - 1)];
-    y++; x = 0;
+    while (x < l.length && !'()[]{}'.includes(l[x])) x++;
+    if (x >= l.length) return null;
+    const m = Motions.matchBracket(L, y, x);
+    return m && { y: m.y, x: m.x, inc: true };
   }
-  const l = L[y], k = cls(l[x]);
-  while (x + 1 < l.length && cls(l[x + 1]) === k) x++;
-  return [y, x];
 }
 
-// returns {y, x, lw?, inc?, keep?} or null
-function motion(k, n, raw) {
-  const y = S.cy, x = S.cx, L = S.lines;
-  switch (k) {
-    case 'h': case 'LEFT': case 'BS': return { y, x: Math.max(0, x - n) };
-    case 'l': case 'RIGHT': case ' ': return { y, x: Math.min(L[y].length, x + n) };
-    case 'j': case 'DOWN': return { y: Math.min(L.length - 1, y + n), x: S.want, lw: true, keep: true };
-    case 'k': case 'UP': return { y: Math.max(0, y - n), x: S.want, lw: true, keep: true };
-    case 'C-d': return { y: Math.min(L.length - 1, y + 10), x: S.want, lw: true, keep: true };
-    case 'C-u': return { y: Math.max(0, y - 10), x: S.want, lw: true, keep: true };
-    case '0': case 'HOME': return { y, x: 0 };
-    case '^': return { y, x: L[y].search(/\S|$/) };
-    case '$': case 'END': return { y, x: Math.max(0, L[y].length - 1), inc: true };
-    case 'w': { let p = [y, x]; for (let i = 0; i < n; i++) p = nextWord(p[0], p[1]); return { y: p[0], x: p[1] }; }
-    case 'b': { let p = [y, x]; for (let i = 0; i < n; i++) p = prevWord(p[0], p[1]); return { y: p[0], x: p[1] }; }
-    case 'e': { let p = [y, x]; for (let i = 0; i < n; i++) p = endWord(p[0], p[1]); return { y: p[0], x: p[1], inc: true }; }
-    case 'G': { const ty = raw ? Math.min(L.length - 1, raw - 1) : L.length - 1; return { y: ty, x: L[ty].search(/\S|$/), lw: true }; }
-    case 'gg': { const ty = raw ? Math.min(L.length - 1, raw - 1) : 0; return { y: ty, x: L[ty].search(/\S|$/), lw: true }; }
-    case '}': return paraMove(1, n);
-    case '{': return paraMove(-1, n);
-    case '%': return matchMotion();
-    case 'W': case 'B': case 'E': { BIG = true; try { return motion(k.toLowerCase(), n, raw); } finally { BIG = false; } }
-    case 'ge': case 'gE': {
-      BIG = k === 'gE';
-      try { let p = [y, x]; for (let i = 0; i < n; i++) p = prevEnd(p[0], p[1]); return { y: p[0], x: p[1], inc: true }; } finally { BIG = false; }
-    }
-    case 'g_': { const ty = Math.min(L.length - 1, y + n - 1); let e = L[ty].length - 1; while (e > 0 && /\s/.test(L[ty][e])) e--; return { y: ty, x: Math.max(0, e), inc: true }; }
-    case 'gj': return motion('j', n, raw);
-    case 'gk': return motion('k', n, raw);
-    case 'g0': return motion('0', n, raw);
-    case 'g^': return motion('^', n, raw);
-    case 'g$': return motion('$', n, raw);
-    case '_': case '+': case '-': {
-      const ty = Math.max(0, Math.min(L.length - 1, k === '-' ? y - n : k === '+' ? y + n : y + n - 1));
-      return { y: ty, x: L[ty].search(/\S|$/), lw: true };
-    }
-    case ';': return S.lastFind ? findChar(S.lastFind.t, S.lastFind.ch, n, true) : null;
-    case ',': return S.lastFind ? findChar({ f: 'F', F: 'f', t: 'T', T: 't' }[S.lastFind.t], S.lastFind.ch, n, true) : null;
-    default: return k.length === 3 && k[0] === '@' ? findChar(k[1], k[2], n, false) : null;   // '@' + f/F/t/T + char
-  }
-}
+function motionCtx() { return { lines: S.lines, y: S.cy, x: S.cx, want: S.want, lastFind: S.lastFind }; }
 
 function move(k, n, raw) {
-  const m = motion(k, n, raw);
+  const m = Motions.resolve(k, n, raw, motionCtx());
   if (!m) return false;
   S.cy = m.y; S.cx = m.keep ? S.want : m.x;
   clamp();
@@ -358,27 +434,39 @@ function move(k, n, raw) {
 }
 
 // ---------------------------------------------------------------- ranges / operators
-function order(a, b) { return (a.y < b.y || (a.y === b.y && a.x <= b.x)) ? [a, b] : [b, a]; }
+class Ranges {
+  static order(a, b) { return (a.y < b.y || (a.y === b.y && a.x <= b.x)) ? [a, b] : [b, a]; }
 
-function getRange(a, b, lw, inc) {
-  [a, b] = order(a, b);
-  if (lw) return { y1: a.y, y2: b.y, lw: true };
-  return { y1: a.y, x1: a.x, y2: b.y, x2: b.x + (inc ? 1 : 0) };
-}
+  static get(a, b, lw, inc) {
+    [a, b] = Ranges.order(a, b);
+    if (lw) return { y1: a.y, y2: b.y, lw: true };
+    return { y1: a.y, x1: a.x, y2: b.y, x2: b.x + (inc ? 1 : 0) };
+  }
 
-function extract(r) {
-  const L = S.lines;
-  if (r.lw) return L.slice(r.y1, r.y2 + 1);
-  if (r.y1 === r.y2) return [L[r.y1].slice(r.x1, r.x2)];
-  const o = [L[r.y1].slice(r.x1)];
-  for (let i = r.y1 + 1; i < r.y2; i++) o.push(L[i]);
-  o.push(L[r.y2].slice(0, r.x2));
-  return o;
+  static extract(L, r) {
+    if (r.lw) return L.slice(r.y1, r.y2 + 1);
+    if (r.y1 === r.y2) return [L[r.y1].slice(r.x1, r.x2)];
+    const o = [L[r.y1].slice(r.x1)];
+    for (let i = r.y1 + 1; i < r.y2; i++) o.push(L[i]);
+    o.push(L[r.y2].slice(0, r.x2));
+    return o;
+  }
+
+  static forMotion(L, cur, m) {
+    const [a, b] = Ranges.order(cur, m);
+    if (m.lw) return { y1: a.y, y2: b.y, lw: true };
+    if (!m.inc && b.x === 0 && b.y > a.y) {
+      const y2 = b.y - 1;
+      if (a.x <= L[a.y].search(/\S|$/)) return { y1: a.y, y2, lw: true };
+      return { y1: a.y, x1: a.x, y2, x2: L[y2].length };
+    }
+    return { y1: a.y, x1: a.x, y2: b.y, x2: b.x + (m.inc ? 1 : 0) };
+  }
 }
 
 function doOp(op, r) {
   if (op.length === 2) { caseOp(op, r); return; }   // gu gU g~ g?
-  S.reg = { text: extract(r), lw: !!r.lw };
+  S.reg = { text: Ranges.extract(S.lines, r), lw: !!r.lw };
   if (op === 'y') {
     S.cy = r.y1; if (!r.lw) S.cx = r.x1;
     S.msg = S.reg.text.length > 2 ? `${S.reg.text.length} lines yanked` : '';
@@ -429,225 +517,143 @@ function paste(after) {
   clamp(); S.want = S.cx;
 }
 
-// ---------------------------------------------------------------- search
-// ---------------------------------------------------------------- extra motions, text objects, g commands
-// f/F/t/T. Forward f/t are inclusive, backward F/T exclusive. rep = repeat with ; or , (t/T step past the neighbour).
-function findChar(k, ch, n, rep) {
-  const l = S.lines[S.cy], fwd = k === 'f' || k === 't';
-  let x = S.cx;
-  if (rep && (k === 't' || k === 'T')) x += fwd ? 1 : -1;
-  for (let i = 0; i < n; i++) {
-    x = fwd ? l.indexOf(ch, x + 1) : (x > 0 ? l.lastIndexOf(ch, x - 1) : -1);
-    if (x < 0) return null;
-  }
-  if (k === 't') x--; else if (k === 'T') x++;
-  return { y: S.cy, x, inc: fwd };
-}
+// ---------------------------------------------------------------- text objects
 
-// { and }: target is the blank line that ends the paragraph (or the first/last line of the buffer).
-function paraMove(dir, n) {
-  const L = S.lines, last = L.length - 1, blank = (i) => L[i].trim() === '';
-  const inb = (v) => v >= 0 && v <= last;
-  let y = S.cy;
-  for (let i = 0; i < n; i++) {
-    while (inb(y + dir) && blank(y)) y += dir;
-    while (inb(y + dir) && !blank(y)) y += dir;
-  }
-  if (dir > 0 && y === last && !blank(y)) return { y, x: L[y].length };
-  return { y, x: 0 };
-}
-
-// ge / gE: end of the previous word. An empty line counts as a word.
-function prevEnd(y, x) {
-  const L = S.lines;
-  let l = L[y];
-  if (x < l.length && cls(l[x]) !== 0) { const k = cls(l[x]); while (x >= 0 && cls(l[x]) === k) x--; }
-  for (;;) {
-    if (x < 0) {
-      if (y === 0) return [0, 0];
-      y--; l = L[y]; x = l.length - 1;
-      if (x < 0) return [y, 0];
-      continue;
+class TextObjects {
+  // Innermost open/close pair around the cursor (cursor on a bracket counts as inside it).
+  static findPair(open, close, ctx) {
+    const { lines: L, y, x } = ctx;
+    let o = null;
+    if (L[y][x] === open) o = { y, x };
+    else {
+      let py = y, px = x - 1, depth = 0;
+      for (;;) {
+        while (px < 0) { if (--py < 0) return null; px = L[py].length - 1; }
+        const c = L[py][px];
+        if (c === close) depth++;
+        else if (c === open) { if (depth === 0) { o = { y: py, x: px }; break; } depth--; }
+        px--;
+      }
     }
-    if (cls(l[x]) !== 0) return [y, x];
-    x--;
-  }
-}
-
-// Partner of the bracket at (y, x), searching across lines; null when unmatched.
-function matchBracket(y, x) {
-  const L = S.lines, c = L[y][x];
-  const open = { '(': ')', '[': ']', '{': '}' }, close = { ')': '(', ']': '[', '}': '{' };
-  const fwd = c in open, a = fwd ? c : close[c], b = fwd ? open[c] : c, d = fwd ? 1 : -1;
-  let depth = 0, py = y, px = x;
-  for (;;) {
-    px += d;
-    while (px < 0 || px >= L[py].length) {
-      py += d;
-      if (py < 0 || py >= L.length) return null;
-      px = fwd ? 0 : L[py].length - 1;
-    }
-    const ch = L[py][px];
-    if (ch === (fwd ? a : b)) depth++;
-    else if (ch === (fwd ? b : a)) { if (depth === 0) return { y: py, x: px }; depth--; }
-  }
-}
-
-// %: jump to the match of the first bracket at or after the cursor.
-function matchMotion() {
-  const l = S.lines[S.cy];
-  let x = S.cx;
-  while (x < l.length && !'()[]{}'.includes(l[x])) x++;
-  if (x >= l.length) return null;
-  const m = matchBracket(S.cy, x);
-  return m && { y: m.y, x: m.x, inc: true };
-}
-
-// Innermost open/close pair around the cursor (cursor on a bracket counts as inside it).
-function findPair(open, close) {
-  const L = S.lines;
-  let o = null;
-  if (L[S.cy][S.cx] === open) o = { y: S.cy, x: S.cx };
-  else {
-    let py = S.cy, px = S.cx - 1, depth = 0;
+    let qy = o.y, qx = o.x + 1, depth = 0;
     for (;;) {
-      while (px < 0) { if (--py < 0) return null; px = L[py].length - 1; }
-      const c = L[py][px];
-      if (c === close) depth++;
-      else if (c === open) { if (depth === 0) { o = { y: py, x: px }; break; } depth--; }
-      px--;
+      while (qx >= L[qy].length) { if (++qy >= L.length) return null; qx = 0; }
+      const c = L[qy][qx];
+      if (c === open) depth++;
+      else if (c === close) { if (depth === 0) return { o, c: { y: qy, x: qx } }; depth--; }
+      qx++;
     }
   }
-  let qy = o.y, qx = o.x + 1, depth = 0;
-  for (;;) {
-    while (qx >= L[qy].length) { if (++qy >= L.length) return null; qx = 0; }
-    const c = L[qy][qx];
-    if (c === open) depth++;
-    else if (c === close) { if (depth === 0) return { o, c: { y: qy, x: qx } }; depth--; }
-    qx++;
-  }
-}
 
-function bracketObj(kind, open, close) {
-  const p = findPair(open, close);
-  if (!p) return null;
-  const L = S.lines, o = p.o, c = p.c;
-  if (kind === 'a') return { y1: o.y, x1: o.x, y2: c.y, x2: c.x + 1 };
-  // a block whose brackets sit on their own lines keeps those lines (like vim's diB)
-  if (c.y > o.y && o.x + 1 >= L[o.y].length && L[c.y].slice(0, c.x).trim() === '') {
-    if (c.y === o.y + 1) return { y1: o.y, x1: L[o.y].length, y2: o.y, x2: L[o.y].length };
-    return { y1: o.y + 1, y2: c.y - 1, lw: true };
+  static bracket(kind, open, close, ctx) {
+    const p = TextObjects.findPair(open, close, ctx);
+    if (!p) return null;
+    const L = ctx.lines, o = p.o, c = p.c;
+    if (kind === 'a') return { y1: o.y, x1: o.x, y2: c.y, x2: c.x + 1 };
+    // a block whose brackets sit on their own lines keeps those lines (like vim's diB)
+    if (c.y > o.y && o.x + 1 >= L[o.y].length && L[c.y].slice(0, c.x).trim() === '') {
+      if (c.y === o.y + 1) return { y1: o.y, x1: L[o.y].length, y2: o.y, x2: L[o.y].length };
+      return { y1: o.y + 1, y2: c.y - 1, lw: true };
+    }
+    return { y1: o.y, x1: o.x + 1, y2: c.y, x2: c.x };
   }
-  return { y1: o.y, x1: o.x + 1, y2: c.y, x2: c.x };
-}
 
-// i' i" i` : the quoted string around the cursor, or the next one on the line. a-variants take surrounding blanks.
-function quoteObj(kind, q) {
-  const y = S.cy, l = S.lines[y], x = S.cx, pos = [];
-  for (let i = 0; i < l.length; i++) {
-    if (l[i] === '\\') { i++; continue; }
-    if (l[i] === q) pos.push(i);
+  // i' i" i` : the quoted string around the cursor, or the next one on the line. a-variants take surrounding blanks.
+  static quote(kind, q, ctx) {
+    const { lines: L, y, x } = ctx, l = L[y], pos = [];
+    for (let i = 0; i < l.length; i++) {
+      if (l[i] === '\\') { i++; continue; }
+      if (l[i] === q) pos.push(i);
+    }
+    let pair = null;
+    for (let i = 0; i + 1 < pos.length; i += 2) {
+      if ((x >= pos[i] && x <= pos[i + 1]) || pos[i] > x) { pair = [pos[i], pos[i + 1]]; break; }
+    }
+    if (!pair) return null;
+    if (kind === 'i') return { y1: y, x1: pair[0] + 1, y2: y, x2: pair[1] };
+    let a = pair[0], b = pair[1] + 1;
+    if (/\s/.test(l[b] || '')) while (b < l.length && /\s/.test(l[b])) b++;
+    else while (a > 0 && /\s/.test(l[a - 1])) a--;
+    return { y1: y, x1: a, y2: y, x2: b };
   }
-  let pair = null;
-  for (let i = 0; i + 1 < pos.length; i += 2) {
-    if ((x >= pos[i] && x <= pos[i + 1]) || pos[i] > x) { pair = [pos[i], pos[i + 1]]; break; }
-  }
-  if (!pair) return null;
-  if (kind === 'i') return { y1: y, x1: pair[0] + 1, y2: y, x2: pair[1] };
-  let a = pair[0], b = pair[1] + 1;
-  if (/\s/.test(l[b] || '')) while (b < l.length && /\s/.test(l[b])) b++;
-  else while (a > 0 && /\s/.test(l[a - 1])) a--;
-  return { y1: y, x1: a, y2: y, x2: b };
-}
 
-function wordObj(kind, big) {
-  const y = S.cy, l = S.lines[y];
-  if (!l.length) return { y1: y, x1: 0, y2: y, x2: 0 };
-  const c = (ch) => (big ? (/\s/.test(ch) ? 0 : 1) : cls(ch));
-  const k = c(l[S.cx]);
-  let a = S.cx, b = S.cx + 1;
-  while (a > 0 && c(l[a - 1]) === k) a--;
-  while (b < l.length && c(l[b]) === k) b++;
-  if (kind === 'a') {
-    if (k !== 0) {
-      let e = b;
-      while (e < l.length && c(l[e]) === 0) e++;
-      if (e > b) b = e; else while (a > 0 && c(l[a - 1]) === 0) a--;
-    } else if (b < l.length) {
-      const k2 = c(l[b]);
-      while (b < l.length && c(l[b]) === k2) b++;
+  static word(kind, big, ctx) {
+    const { lines: L, y, x } = ctx, l = L[y];
+    if (!l.length) return { y1: y, x1: 0, y2: y, x2: 0 };
+    const c = (ch) => (big ? (/\s/.test(ch) ? 0 : 1) : Chars.cls(ch));
+    const k = c(l[x]);
+    let a = x, b = x + 1;
+    while (a > 0 && c(l[a - 1]) === k) a--;
+    while (b < l.length && c(l[b]) === k) b++;
+    if (kind === 'a') {
+      if (k !== 0) {
+        let e = b;
+        while (e < l.length && c(l[e]) === 0) e++;
+        if (e > b) b = e; else while (a > 0 && c(l[a - 1]) === 0) a--;
+      } else if (b < l.length) {
+        const k2 = c(l[b]);
+        while (b < l.length && c(l[b]) === k2) b++;
+      }
+    }
+    return { y1: y, x1: a, y2: y, x2: b };
+  }
+
+  static para(kind, ctx) {
+    const { lines: L, y } = ctx, blank = (y) => L[y].trim() === '', bl = blank(y);
+    let a = y, b = y;
+    while (a > 0 && blank(a - 1) === bl) a--;
+    while (b < L.length - 1 && blank(b + 1) === bl) b++;
+    if (kind === 'a') {
+      if (b < L.length - 1) { b++; while (b < L.length - 1 && blank(b + 1) === blank(b)) b++; }
+      else if (a > 0) { a--; while (a > 0 && blank(a - 1) === blank(a)) a--; }
+    }
+    return { y1: a, y2: b, lw: true };
+  }
+
+  // it / at: the innermost HTML/XML element around the cursor. Void elements, self-closing tags and comments are skipped.
+  static tag(kind, ctx) {
+    const { lines: L, y, x } = ctx, offs = [];
+    let text = '';
+    for (let y = 0; y < L.length; y++) { offs.push(text.length); text += L[y] + '\n'; }
+    const pos = offs[y] + x;
+    const VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
+    const re = /<!--[\s\S]*?-->|<(\/?)([A-Za-z][\w:.-]*)(?:\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?>/g;
+    const stack = [], pairs = [];
+    let m;
+    while ((m = re.exec(text))) {
+      if (m[0].startsWith('<!--') || m[0].endsWith('/>') || (!m[1] && VOID.test(m[2]))) continue;
+      if (!m[1]) { stack.push({ name: m[2].toLowerCase(), s: m.index, e: m.index + m[0].length }); continue; }
+      let i = stack.length - 1;
+      while (i >= 0 && stack[i].name !== m[2].toLowerCase()) i--;
+      if (i < 0) continue;
+      const o = stack[i];
+      stack.length = i;
+      pairs.push({ os: o.s, oe: o.e, cs: m.index, ce: m.index + m[0].length });
+    }
+    let best = null;
+    for (const p of pairs) if (p.os <= pos && pos < p.ce && (!best || p.ce - p.os < best.ce - best.os)) best = p;
+    if (!best) return null;
+    const toYX = (o) => { let y = 0; while (y + 1 < offs.length && offs[y + 1] <= o) y++; return { y, x: o - offs[y] }; };
+    const a = toYX(kind === 'i' ? best.oe : best.os), b = toYX(kind === 'i' ? best.cs : best.ce);
+    return { y1: a.y, x1: a.x, y2: b.y, x2: b.x };
+  }
+
+  // kind is 'i' (inner) or 'a' (around); ch is the object key. null when there is no such object here.
+  static find(kind, ch, ctx) {
+    switch (ch) {
+      case 'w': return TextObjects.word(kind, false, ctx);
+      case 'W': return TextObjects.word(kind, true, ctx);
+      case "'": case '"': case '`': return TextObjects.quote(kind, ch, ctx);
+      case '(': case ')': case 'b': return TextObjects.bracket(kind, '(', ')', ctx);
+      case '[': case ']': return TextObjects.bracket(kind, '[', ']', ctx);
+      case '{': case '}': case 'B': return TextObjects.bracket(kind, '{', '}', ctx);
+      case '<': case '>': return TextObjects.bracket(kind, '<', '>', ctx);
+      case 't': return TextObjects.tag(kind, ctx);
+      case 'p': return TextObjects.para(kind, ctx);
+      default: return null;
     }
   }
-  return { y1: y, x1: a, y2: y, x2: b };
-}
 
-function paraObj(kind) {
-  const L = S.lines, blank = (y) => L[y].trim() === '', bl = blank(S.cy);
-  let a = S.cy, b = S.cy;
-  while (a > 0 && blank(a - 1) === bl) a--;
-  while (b < L.length - 1 && blank(b + 1) === bl) b++;
-  if (kind === 'a') {
-    if (b < L.length - 1) { b++; while (b < L.length - 1 && blank(b + 1) === blank(b)) b++; }
-    else if (a > 0) { a--; while (a > 0 && blank(a - 1) === blank(a)) a--; }
-  }
-  return { y1: a, y2: b, lw: true };
-}
-
-// it / at: the innermost HTML/XML element around the cursor. Void elements, self-closing tags and comments are skipped.
-function tagObj(kind) {
-  const L = S.lines, offs = [];
-  let text = '';
-  for (let y = 0; y < L.length; y++) { offs.push(text.length); text += L[y] + '\n'; }
-  const pos = offs[S.cy] + S.cx;
-  const VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
-  const re = /<!--[\s\S]*?-->|<(\/?)([A-Za-z][\w:.-]*)(?:\s(?:"[^"]*"|'[^']*'|[^<>"'])*)?>/g;
-  const stack = [], pairs = [];
-  let m;
-  while ((m = re.exec(text))) {
-    if (m[0].startsWith('<!--') || m[0].endsWith('/>') || (!m[1] && VOID.test(m[2]))) continue;
-    if (!m[1]) { stack.push({ name: m[2].toLowerCase(), s: m.index, e: m.index + m[0].length }); continue; }
-    let i = stack.length - 1;
-    while (i >= 0 && stack[i].name !== m[2].toLowerCase()) i--;
-    if (i < 0) continue;
-    const o = stack[i];
-    stack.length = i;
-    pairs.push({ os: o.s, oe: o.e, cs: m.index, ce: m.index + m[0].length });
-  }
-  let best = null;
-  for (const p of pairs) if (p.os <= pos && pos < p.ce && (!best || p.ce - p.os < best.ce - best.os)) best = p;
-  if (!best) return null;
-  const toYX = (o) => { let y = 0; while (y + 1 < offs.length && offs[y + 1] <= o) y++; return { y, x: o - offs[y] }; };
-  const a = toYX(kind === 'i' ? best.oe : best.os), b = toYX(kind === 'i' ? best.cs : best.ce);
-  return { y1: a.y, x1: a.x, y2: b.y, x2: b.x };
-}
-
-// kind is 'i' (inner) or 'a' (around); ch is the object key. null when there is no such object here.
-function textObject(kind, ch) {
-  switch (ch) {
-    case 'w': return wordObj(kind, false);
-    case 'W': return wordObj(kind, true);
-    case "'": case '"': case '`': return quoteObj(kind, ch);
-    case '(': case ')': case 'b': return bracketObj(kind, '(', ')');
-    case '[': case ']': return bracketObj(kind, '[', ']');
-    case '{': case '}': case 'B': return bracketObj(kind, '{', '}');
-    case '<': case '>': return bracketObj(kind, '<', '>');
-    case 't': return tagObj(kind);
-    case 'p': return paraObj(kind);
-    default: return null;
-  }
-}
-
-// Range an operator covers for motion m. Exclusive motions that end in column 0 stop at the end of the previous
-// line, and become linewise when they also start at or before the first non-blank (d} on a whole paragraph).
-function opRange(m) {
-  const [a, b] = order({ y: S.cy, x: S.cx }, m);
-  if (m.lw) return { y1: a.y, y2: b.y, lw: true };
-  if (!m.inc && b.x === 0 && b.y > a.y) {
-    const y2 = b.y - 1;
-    if (a.x <= S.lines[a.y].search(/\S|$/)) return { y1: a.y, y2, lw: true };
-    return { y1: a.y, x1: a.x, y2, x2: S.lines[y2].length };
-  }
-  return { y1: a.y, x1: a.x, y2: b.y, x2: b.x + (m.inc ? 1 : 0) };
 }
 
 // gu gU g~ g? on a range.
@@ -680,14 +686,16 @@ function searchWord(dir, whole) {
   findNext(dir);
 }
 
-// Next occurrence of p in l at/after `from` (dir > 0) or at/before `from` (dir < 0), honouring whole-word mode.
-function occ(l, p, from, dir) {
-  let x = dir > 0 ? l.indexOf(p, from) : (from >= 0 ? l.lastIndexOf(p, from) : -1);
-  while (x >= 0) {
-    if (!S.sw || (!/\w/.test(l[x - 1] || '') && !/\w/.test(l[x + p.length] || ''))) return x;
-    x = dir > 0 ? l.indexOf(p, x + 1) : (x > 0 ? l.lastIndexOf(p, x - 1) : -1);
+class Search {
+  // Next occurrence of p in l at/after `from` (dir > 0) or at/before `from` (dir < 0), honouring whole-word mode.
+  static occurrence(l, p, from, dir, whole) {
+    let x = dir > 0 ? l.indexOf(p, from) : (from >= 0 ? l.lastIndexOf(p, from) : -1);
+    while (x >= 0) {
+      if (!whole || (!/\w/.test(l[x - 1] || '') && !/\w/.test(l[x + p.length] || ''))) return x;
+      x = dir > 0 ? l.indexOf(p, x + 1) : (x > 0 ? l.lastIndexOf(p, x - 1) : -1);
+    }
+    return -1;
   }
-  return -1;
 }
 
 function findNext(dir) {
@@ -698,8 +706,8 @@ function findNext(dir) {
     const y = (((S.cy + dir * i) % total) + total) % total;
     const l = L[y];
     let x;
-    if (dir > 0) x = occ(l, p, i === 0 ? S.cx + 1 : 0, 1);
-    else x = i === 0 ? occ(l, p, S.cx - 1, -1) : occ(l, p, l.length, -1);
+    if (dir > 0) x = Search.occurrence(l, p, i === 0 ? S.cx + 1 : 0, 1, S.sw);
+    else x = i === 0 ? Search.occurrence(l, p, S.cx - 1, -1, S.sw) : Search.occurrence(l, p, l.length, -1, S.sw);
     if (x >= 0) { S.cy = y; S.cx = x; S.want = x; return; }
   }
   S.msg = 'Pattern not found: ' + p;
@@ -1142,7 +1150,7 @@ function normalKey(k) {
   } else if (S.pend === 'oi' || S.pend === 'oa') {      // operator + i/a waiting for the object key
     const kind = S.pend[1], op = S.op;
     S.pend = ''; S.op = null; S.count = '';
-    const r = k.length === 1 ? textObject(kind, k) : null;
+    const r = k.length === 1 ? TextObjects.find(kind, k, { lines: S.lines, y: S.cy, x: S.cx }) : null;
     if (r) doOp(op, r); else S.msg = 'No such text object here';
     return;
   }
@@ -1168,17 +1176,17 @@ function normalKey(k) {
       doOp(op, { y1: S.cy, y2, lw: true }); return;
     }
     let m;
-    if (op === 'c' && k === 'w' && cls(cur()[S.cx] || ' ')) {
+    if (op === 'c' && k === 'w' && Chars.cls(cur()[S.cx] || ' ')) {
       let p = [S.cy, S.cx];
-      for (let i = 0; i < tot; i++) p = endWord(p[0], i === 0 ? p[1] - 1 : p[1]);
+      for (let i = 0; i < tot; i++) p = Words.end(S.lines, p[0], i === 0 ? p[1] - 1 : p[1]);
       m = { y: p[0], x: p[1], inc: true };
     } else {
-      m = motion(k, tot, raw);
+      m = Motions.resolve(k, tot, raw, motionCtx());
       // dw on the last word of a line stops at the end of that line instead of joining the next one
       if (m && (k === 'w' || k === 'W') && m.y > S.cy) m = { y: m.y - 1, x: S.lines[m.y - 1].length };
     }
     if (!m) return;
-    doOp(op, opRange(m));
+    doOp(op, Ranges.forMotion(S.lines, { y: S.cy, x: S.cx }, m));
     return;
   }
 
@@ -1311,7 +1319,7 @@ function visualKey(k) {
   S.count = '';
   if (k.length === 1 && 'dyxcDXY'.includes(k)) {
     const lw = S.vline || /[DXY]/.test(k);
-    const r = getRange(S.anchor, { y: S.cy, x: S.cx }, lw, true);
+    const r = Ranges.get(S.anchor, { y: S.cy, x: S.cx }, lw, true);
     if (!lw && S.lines[r.y2].length === 0 && r.y2 < S.lines.length - 1) { r.y2++; r.x2 = 0; }   // ending on an empty line includes its newline
     S.mode = 'NORMAL';
     doOp(k === 'x' || k === 'D' || k === 'X' ? 'd' : k.toLowerCase(), r);
@@ -1319,7 +1327,7 @@ function visualKey(k) {
   }
   if (k === 'gu' || k === 'gU' || k === 'g~' || k === 'g?' || k === 'u' || k === 'U' || k === '~') {
     const op = k.length === 2 ? k : k === 'u' ? 'gu' : k === 'U' ? 'gU' : 'g~';
-    const r = getRange(S.anchor, { y: S.cy, x: S.cx }, S.vline, true);
+    const r = Ranges.get(S.anchor, { y: S.cy, x: S.cx }, S.vline, true);
     S.mode = 'NORMAL'; caseOp(op, r); return;
   }
   if (k === 'o') {
@@ -1327,7 +1335,7 @@ function visualKey(k) {
     S.cy = S.anchor.y; S.cx = S.anchor.x; S.anchor = t; return;
   }
   if (k === ':') {
-    const [a, b] = order(S.anchor, { y: S.cy, x: S.cx });
+    const [a, b] = Ranges.order(S.anchor, { y: S.cy, x: S.cx });
     S.vs = { y1: a.y, y2: b.y };
     S.mode = 'COMMAND'; S.cmd = "'<,'>"; return;
   }
@@ -1368,31 +1376,33 @@ function onKey(k) {
 }
 
 // ---------------------------------------------------------------- input parsing
-function parseKeys(s) {
-  const ks = [];
-  const map = { A: 'UP', B: 'DOWN', C: 'RIGHT', D: 'LEFT', H: 'HOME', F: 'END', '3~': 'DEL', '1~': 'HOME', '4~': 'END', '7~': 'HOME', '8~': 'END', '15~': 'F5', '17~': 'F6', Q: 'F2', '12~': 'F2' };
-  for (let i = 0; i < s.length;) {
-    const c = s[i];
-    if (c === '\x1b') {
-      if (s[i + 1] === '[' || s[i + 1] === 'O') {
-        let j = i + 2;
-        while (j < s.length && !/[A-Za-z~]/.test(s[j])) j++;
-        const seq = s.slice(i + 2, j + 1);
-        i = j + 1;
-        ks.push(map[seq] || 'UNKNOWN');
-        continue;
+class KeyParser {
+  static parse(s) {
+    const ks = [];
+    const map = { A: 'UP', B: 'DOWN', C: 'RIGHT', D: 'LEFT', H: 'HOME', F: 'END', '3~': 'DEL', '1~': 'HOME', '4~': 'END', '7~': 'HOME', '8~': 'END', '15~': 'F5', '17~': 'F6', Q: 'F2', '12~': 'F2' };
+    for (let i = 0; i < s.length;) {
+      const c = s[i];
+      if (c === '\x1b') {
+        if (s[i + 1] === '[' || s[i + 1] === 'O') {
+          let j = i + 2;
+          while (j < s.length && !/[A-Za-z~]/.test(s[j])) j++;
+          const seq = s.slice(i + 2, j + 1);
+          i = j + 1;
+          ks.push(map[seq] || 'UNKNOWN');
+          continue;
+        }
+        ks.push('ESC'); i++; continue;
       }
-      ks.push('ESC'); i++; continue;
+      const code = c.charCodeAt(0);
+      if (code === 13 || code === 10) ks.push('ENTER');
+      else if (code === 127 || code === 8) ks.push('BS');
+      else if (code === 9) ks.push('TAB');
+      else if (code < 32) ks.push('C-' + String.fromCharCode(code + 96));
+      else { const ch = String.fromCodePoint(s.codePointAt(i)); ks.push(ch); i += ch.length; continue; }
+      i++;
     }
-    const code = c.charCodeAt(0);
-    if (code === 13 || code === 10) ks.push('ENTER');
-    else if (code === 127 || code === 8) ks.push('BS');
-    else if (code === 9) ks.push('TAB');
-    else if (code < 32) ks.push('C-' + String.fromCharCode(code + 96));
-    else { const ch = String.fromCodePoint(s.codePointAt(i)); ks.push(ch); i += ch.length; continue; }
-    i++;
+    return ks;
   }
-  return ks;
 }
 
 // ---------------------------------------------------------------- rendering
@@ -1439,7 +1449,7 @@ function withHud(base, C) {
 }
 
 function inSel(y, x) {
-  const [a, b] = order(S.anchor, { y: S.cy, x: S.cx });
+  const [a, b] = Ranges.order(S.anchor, { y: S.cy, x: S.cx });
   if (y < a.y || y > b.y) return false;
   if (S.vline) return true;
   if (y === a.y && x < a.x) return false;
@@ -1454,51 +1464,53 @@ const C_GRAY = '\x1b[90m', C_GREEN = '\x1b[32m', C_CYAN = '\x1b[36m', C_YELLOW =
 const C_MAGENTA = '\x1b[35m', C_BLUE = '\x1b[94m', C_RED = '\x1b[31m';
 
 // Per-character colour codes for one PowerShell line; inBlock carries <# ... #> state across lines.
-function psColors(line, inBlock) {
-  const col = new Array(line.length).fill('');
-  let i = 0;
-  while (i < line.length) {
-    if (inBlock) {
-      const e = line.indexOf('#>', i);
-      const to = e < 0 ? line.length : e + 2;
-      col.fill(C_GRAY, i, to); i = to;
-      if (e >= 0) inBlock = false;
-      continue;
-    }
-    const c = line[i], rest = line.slice(i);
-    if (c === '<' && line[i + 1] === '#') { col.fill(C_GRAY, i, i + 2); i += 2; inBlock = true; continue; }
-    if (c === '#') { col.fill(C_GRAY, i); break; }
-    if (c === '"' || c === "'") {
-      let j = i + 1;
-      while (j < line.length) {
-        if (c === '"' && line[j] === '`') { j += 2; continue; }
-        if (line[j] === c) { if (c === "'" && line[j + 1] === "'") { j += 2; continue; } break; }
-        j++;
+class PowerShellHighlighter {
+  static colorize(line, inBlock) {
+    const col = new Array(line.length).fill('');
+    let i = 0;
+    while (i < line.length) {
+      if (inBlock) {
+        const e = line.indexOf('#>', i);
+        const to = e < 0 ? line.length : e + 2;
+        col.fill(C_GRAY, i, to); i = to;
+        if (e >= 0) inBlock = false;
+        continue;
       }
-      col.fill(C_GREEN, i, Math.min(line.length, j + 1)); i = j + 1; continue;
+      const c = line[i], rest = line.slice(i);
+      if (c === '<' && line[i + 1] === '#') { col.fill(C_GRAY, i, i + 2); i += 2; inBlock = true; continue; }
+      if (c === '#') { col.fill(C_GRAY, i); break; }
+      if (c === '"' || c === "'") {
+        let j = i + 1;
+        while (j < line.length) {
+          if (c === '"' && line[j] === '`') { j += 2; continue; }
+          if (line[j] === c) { if (c === "'" && line[j + 1] === "'") { j += 2; continue; } break; }
+          j++;
+        }
+        col.fill(C_GREEN, i, Math.min(line.length, j + 1)); i = j + 1; continue;
+      }
+      if (c === '$') {
+        const m = /^\$(?:\{[^}]*\}|[\w:?^$]+)/.exec(rest);
+        if (m) { col.fill(C_CYAN, i, i + m[0].length); i += m[0].length; continue; }
+      }
+      if (/[A-Za-z]/.test(c) && (i === 0 || !/[\w\-$]/.test(line[i - 1]))) {
+        let m = /^[A-Za-z]\w*(?:-[A-Za-z]\w*)+/.exec(rest);
+        if (m) { col.fill(C_YELLOW, i, i + m[0].length); i += m[0].length; continue; }
+        m = /^[A-Za-z]\w*/.exec(rest);
+        if (PS_KW.has(m[0].toLowerCase())) col.fill(C_MAGENTA, i, i + m[0].length);
+        i += m[0].length; continue;
+      }
+      if (c === '-' && /[A-Za-z]/.test(line[i + 1] || '') && (i === 0 || /[\s(]/.test(line[i - 1]))) {
+        const m = /^-\w+/.exec(rest);
+        col.fill(C_BLUE, i, i + m[0].length); i += m[0].length; continue;
+      }
+      if (/\d/.test(c) && !/\w/.test(line[i - 1] || '')) {
+        const m = /^\d[\d.]*/.exec(rest);
+        col.fill(C_RED, i, i + m[0].length); i += m[0].length; continue;
+      }
+      i++;
     }
-    if (c === '$') {
-      const m = /^\$(?:\{[^}]*\}|[\w:?^$]+)/.exec(rest);
-      if (m) { col.fill(C_CYAN, i, i + m[0].length); i += m[0].length; continue; }
-    }
-    if (/[A-Za-z]/.test(c) && (i === 0 || !/[\w\-$]/.test(line[i - 1]))) {
-      let m = /^[A-Za-z]\w*(?:-[A-Za-z]\w*)+/.exec(rest);
-      if (m) { col.fill(C_YELLOW, i, i + m[0].length); i += m[0].length; continue; }
-      m = /^[A-Za-z]\w*/.exec(rest);
-      if (PS_KW.has(m[0].toLowerCase())) col.fill(C_MAGENTA, i, i + m[0].length);
-      i += m[0].length; continue;
-    }
-    if (c === '-' && /[A-Za-z]/.test(line[i + 1] || '') && (i === 0 || /[\s(]/.test(line[i - 1]))) {
-      const m = /^-\w+/.exec(rest);
-      col.fill(C_BLUE, i, i + m[0].length); i += m[0].length; continue;
-    }
-    if (/\d/.test(c) && !/\w/.test(line[i - 1] || '')) {
-      const m = /^\d[\d.]*/.exec(rest);
-      col.fill(C_RED, i, i + m[0].length); i += m[0].length; continue;
-    }
-    i++;
+    return { col, inBlock };
   }
-  return { col, inBlock };
 }
 
 const SH_KW = new Set(['if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'in',
@@ -1515,58 +1527,60 @@ function isShell() {
 }
 
 // Per-character colour codes for one shell line. st carries an open heredoc ({term, strip}) across lines.
-function shColors(line, st) {
-  const col = new Array(line.length).fill('');
-  if (st) {
-    col.fill(C_GREEN);
-    return { col, inBlock: (st.strip ? line.trim() : line) === st.term ? false : st };
+class ShellHighlighter {
+  static colorize(line, st) {
+    const col = new Array(line.length).fill('');
+    if (st) {
+      col.fill(C_GREEN);
+      return { col, inBlock: (st.strip ? line.trim() : line) === st.term ? false : st };
+    }
+    let heredoc = false, cmdPos = true, i = 0;
+    while (i < line.length) {
+      const c = line[i], rest = line.slice(i);
+      if (c === '\\') { i += 2; continue; }
+      if (c === '#' && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) { col.fill(C_GRAY, i); break; }
+      if (c === "'") {
+        const j = line.indexOf("'", i + 1), e = j < 0 ? line.length : j + 1;
+        col.fill(C_GREEN, i, e); i = e; cmdPos = false; continue;
+      }
+      if (c === '"') {
+        let j = i + 1;
+        while (j < line.length && line[j] !== '"') { if (line[j] === '\\') j++; j++; }
+        const e = Math.min(line.length, j + 1);
+        col.fill(C_GREEN, i, e);
+        const re = /\$(?:\{[^}]*\}|\(|[A-Za-z_]\w*|[0-9@*#?!$-])/g, inner = line.slice(i, e);
+        let m;
+        while ((m = re.exec(inner))) col.fill(C_CYAN, i + m.index, i + m.index + m[0].length);
+        i = e; cmdPos = false; continue;
+      }
+      if (c === '$') {
+        const m = /^\$(?:\{[^}]*\}|\(\(?|[A-Za-z_]\w*|[0-9@*#?!$-])/.exec(rest);
+        if (m) { col.fill(C_CYAN, i, i + m[0].length); i += m[0].length; cmdPos = false; continue; }
+      }
+      if (c === '`') { col.fill(C_YELLOW, i, i + 1); i++; continue; }
+      if (c === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
+        const m = /^<<(-?)\s*(['"]?)([A-Za-z_]\w*)\2/.exec(rest);
+        if (m) { heredoc = { term: m[3], strip: !!m[1] }; col.fill(C_MAGENTA, i, i + m[0].length); i += m[0].length; continue; }
+      }
+      if (/[;&|(]/.test(c)) { cmdPos = true; i++; continue; }
+      if (/\s/.test(c)) { i++; continue; }
+      const m = /^[^\s;&|()<>'"$`#\\]+/.exec(rest);
+      if (!m) { i++; continue; }
+      const w = m[0];
+      const asg = /^[A-Za-z_]\w*\+?=/.exec(w);
+      if (asg && cmdPos) { col.fill(C_CYAN, i, i + asg[0].length); i += asg[0].length; continue; }   // NAME=value, then keep scanning
+      if (SH_KW.has(w) && cmdPos) { col.fill(C_MAGENTA, i, i + w.length); cmdPos = SH_OPEN.has(w); }
+      else if (w === '{') { cmdPos = true; }
+      else if (w === '[[' || w === ']]' || w === '[' || w === ']') { col.fill(C_YELLOW, i, i + w.length); cmdPos = false; }
+      else if (SH_BI.has(w) && cmdPos) { col.fill(C_YELLOW, i, i + w.length); cmdPos = false; }
+      else if (/^--?[A-Za-z]/.test(w) && !cmdPos) { col.fill(C_BLUE, i, i + w.length); }
+      else if (/^\d+$/.test(w)) { col.fill(C_RED, i, i + w.length); cmdPos = false; }
+      else if (SH_OPEN.has(w)) { cmdPos = true; }
+      else { cmdPos = false; }
+      i += w.length;
+    }
+    return { col, inBlock: heredoc };
   }
-  let heredoc = false, cmdPos = true, i = 0;
-  while (i < line.length) {
-    const c = line[i], rest = line.slice(i);
-    if (c === '\\') { i += 2; continue; }
-    if (c === '#' && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) { col.fill(C_GRAY, i); break; }
-    if (c === "'") {
-      const j = line.indexOf("'", i + 1), e = j < 0 ? line.length : j + 1;
-      col.fill(C_GREEN, i, e); i = e; cmdPos = false; continue;
-    }
-    if (c === '"') {
-      let j = i + 1;
-      while (j < line.length && line[j] !== '"') { if (line[j] === '\\') j++; j++; }
-      const e = Math.min(line.length, j + 1);
-      col.fill(C_GREEN, i, e);
-      const re = /\$(?:\{[^}]*\}|\(|[A-Za-z_]\w*|[0-9@*#?!$-])/g, inner = line.slice(i, e);
-      let m;
-      while ((m = re.exec(inner))) col.fill(C_CYAN, i + m.index, i + m.index + m[0].length);
-      i = e; cmdPos = false; continue;
-    }
-    if (c === '$') {
-      const m = /^\$(?:\{[^}]*\}|\(\(?|[A-Za-z_]\w*|[0-9@*#?!$-])/.exec(rest);
-      if (m) { col.fill(C_CYAN, i, i + m[0].length); i += m[0].length; cmdPos = false; continue; }
-    }
-    if (c === '`') { col.fill(C_YELLOW, i, i + 1); i++; continue; }
-    if (c === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
-      const m = /^<<(-?)\s*(['"]?)([A-Za-z_]\w*)\2/.exec(rest);
-      if (m) { heredoc = { term: m[3], strip: !!m[1] }; col.fill(C_MAGENTA, i, i + m[0].length); i += m[0].length; continue; }
-    }
-    if (/[;&|(]/.test(c)) { cmdPos = true; i++; continue; }
-    if (/\s/.test(c)) { i++; continue; }
-    const m = /^[^\s;&|()<>'"$`#\\]+/.exec(rest);
-    if (!m) { i++; continue; }
-    const w = m[0];
-    const asg = /^[A-Za-z_]\w*\+?=/.exec(w);
-    if (asg && cmdPos) { col.fill(C_CYAN, i, i + asg[0].length); i += asg[0].length; continue; }   // NAME=value, then keep scanning
-    if (SH_KW.has(w) && cmdPos) { col.fill(C_MAGENTA, i, i + w.length); cmdPos = SH_OPEN.has(w); }
-    else if (w === '{') { cmdPos = true; }
-    else if (w === '[[' || w === ']]' || w === '[' || w === ']') { col.fill(C_YELLOW, i, i + w.length); cmdPos = false; }
-    else if (SH_BI.has(w) && cmdPos) { col.fill(C_YELLOW, i, i + w.length); cmdPos = false; }
-    else if (/^--?[A-Za-z]/.test(w) && !cmdPos) { col.fill(C_BLUE, i, i + w.length); }
-    else if (/^\d+$/.test(w)) { col.fill(C_RED, i, i + w.length); cmdPos = false; }
-    else if (SH_OPEN.has(w)) { cmdPos = true; }
-    else { cmdPos = false; }
-    i += w.length;
-  }
-  return { col, inBlock: heredoc };
 }
 
 // Compose syntax colours with the visual-mode selection (inverse video).
@@ -1599,16 +1613,16 @@ function render() {
   if (bl) rows.push(bufLine(C));
   const kind = fileKind();
   const syn = S.syn === null ? !!kind : S.syn;
-  const colorize = kind === 'bash' ? shColors : psColors;
+  const Highlighter = kind === 'bash' ? ShellHighlighter : PowerShellHighlighter;
   let blk = false;
-  if (syn && S.lines.length <= 5000) for (let y = 0; y < S.top; y++) blk = colorize(S.lines[y], blk).inBlock;
+  if (syn && S.lines.length <= 5000) for (let y = 0; y < S.top; y++) blk = Highlighter.colorize(S.lines[y], blk).inBlock;
   for (let i = 0; i < eh; i++) {
     const y = S.top + i;
     if (y >= S.lines.length) { rows.push('\x1b[34m~\x1b[0m'); continue; }
     const num = String(y + 1).padStart(gw - 1) + ' ';
     const seg = S.lines[y].slice(S.left, S.left + tw);
     let cols = [];
-    if (syn) { const r = colorize(S.lines[y], blk); cols = r.col; blk = r.inBlock; }
+    if (syn) { const r = Highlighter.colorize(S.lines[y], blk); cols = r.col; blk = r.inBlock; }
     rows.push('\x1b[90m' + num + '\x1b[0m' + paint(y, seg, cols));
   }
 
@@ -1667,7 +1681,7 @@ function start() {
   inp.setEncoding('utf8');
   inp.resume();
   inp.on('data', (d) => {
-    for (const k of parseKeys(d)) {
+    for (const k of KeyParser.parse(d)) {
       try { onKey(k); } catch (e) { S.msg = 'Error: ' + e.message; }
     }
     render();

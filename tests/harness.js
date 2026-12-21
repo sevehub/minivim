@@ -1,5 +1,5 @@
 // Loads minivim.js without starting the editor and drives it key by key.
-// This file is the only place that touches minivim.js internals (S, onKey, parseKeys), so a refactor
+// This file is the only place that touches minivim.js internals (S, onKey, KeyParser), so a refactor
 // only has to adapt the few lines marked ADAPTER; the cases in unit.js stay unchanged.
 const fs = require('fs');
 const path = require('path');
@@ -8,7 +8,7 @@ const FILE = process.env.MINIVIM || path.join(__dirname, '..', 'minivim.js');
 
 function load() {
   let src = fs.readFileSync(FILE, 'utf8').replace(/^#![^\n]*\n/, '');
-  src = src.replace(/\nstart\(\);\s*$/, '\nmodule.exports = { S, T, onKey, parseKeys };');   // ADAPTER: what to expose
+  src = src.replace(/\nstart\(\);\s*$/, '\nmodule.exports = { S, T, onKey, parseKeys: (s) => KeyParser.parse(s) };');   // ADAPTER: what to expose
   const m = { exports: {} };
   new Function('require', 'module', 'exports', 'process', src)(require, m, m.exports, process);
   return m.exports;
