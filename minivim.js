@@ -13,10 +13,9 @@ const inp = process.stdin;
 
 // ---------------------------------------------------------------- state
 const S = {
-  lines: [''], cy: 0, cx: 0, want: 0, top: 0, left: 0,
-  mode: 'NORMAL', file: null, dirty: false, msg: '', cmd: '',
+  mode: 'NORMAL', msg: '', cmd: '',
   count: '', op: null, opn: 1, pend: '',
-  reg: { text: [], lw: false }, undo: [], redo: [],
+  reg: { text: [], lw: false },
   anchor: null, vline: false, search: '',
   errs: [], errI: -1, syn: null, // syn: null = auto by extension
   lastFind: null, lastIns: null, lastVis: null, sw: false,   // f/t repeat, gi position, gv selection, whole-word search
@@ -162,61 +161,121 @@ function save(f) {
 }
 
 // ---------------------------------------------------------------- buffers
-// S always holds the active buffer; the others are stashed in B. Switching swaps these fields.
-const BF = ['lines', 'cy', 'cx', 'want', 'top', 'left', 'file', 'dirty', 'undo', 'redo'];
-const B = [{}];
-let cb = 0, alt = -1;
+class Document {
+  constructor() {
+    this.lines = [''];
+    this.file = null;
+    this.dirty = false;
+    this.undo = [];
+    this.redo = [];
+  }
+}
 
-const bufName = (i) => { const f = i === cb ? S.file : B[i].file; return f ? path.basename(f) : '[No Name]'; };
-const bufDirty = (i) => (i === cb ? S.dirty : B[i].dirty);
-const anyDirty = () => B.some((_, i) => bufDirty(i));
-function bufStash() { for (const k of BF) B[cb][k] = S[k]; }
+class View {
+  constructor() {
+    this.cy = 0;
+    this.cx = 0;
+    this.want = 0;
+    this.top = 0;
+    this.left = 0;
+  }
+}
+
+class Workspace {
+  constructor() {
+    this.entries = [{ doc: new Document(), view: new View() }];
+    this.active = 0;
+    this.alternate = -1;
+  }
+
+  current() { return this.entries[this.active]; }
+  get(index) { return this.entries[index]; }
+  list() { return this.entries; }
+  size() { return this.entries.length; }
+  currentIndex() { return this.active; }
+  alternateIndex() { return this.alternate; }
+
+  add() {
+    this.alternate = this.active;
+    this.entries.push({ doc: new Document(), view: new View() });
+    this.active = this.entries.length - 1;
+    return this.active;
+  }
+
+  switchTo(index) {
+    if (index < 0 || index >= this.entries.length || index === this.active) return false;
+    this.alternate = this.active;
+    this.active = index;
+    return true;
+  }
+
+  removeCurrent() {
+    const index = this.active;
+    this.entries.splice(index, 1);
+    if (this.alternate === index) this.alternate = -1;
+    else if (this.alternate > index) this.alternate--;
+    this.active = Math.min(index, this.entries.length - 1);
+  }
+
+  resetCurrent() { this.entries[this.active] = { doc: new Document(), view: new View() }; }
+
+  anyDirty() { return this.entries.some(({ doc }) => doc.dirty); }
+}
+
+const workspace = new Workspace();
+const stateFields = {
+  lines: 'doc', file: 'doc', dirty: 'doc', undo: 'doc', redo: 'doc',
+  cy: 'view', cx: 'view', want: 'view', top: 'view', left: 'view',
+};
+Object.defineProperties(S, Object.fromEntries(Object.entries(stateFields).map(([field, part]) => [field, {
+  enumerable: true,
+  get() { return workspace.current()[part][field]; },
+  set(value) { workspace.current()[part][field] = value; },
+}])));
+
+const bufName = (i) => { const f = workspace.get(i).doc.file; return f ? path.basename(f) : '[No Name]'; };
+const bufDirty = (i) => workspace.get(i).doc.dirty;
+const anyDirty = () => workspace.anyDirty();
 function bufGo(i) {
-  if (i < 0 || i >= B.length || i === cb) return;
-  bufStash(); alt = cb; cb = i;
-  for (const k of BF) S[k] = B[i][k];
+  if (!workspace.switchTo(i)) return;
   S.mode = 'NORMAL'; S.op = null; S.count = ''; S.pend = '';
   clamp();
 }
-function resetBuf() {
-  S.lines = ['']; S.cy = S.cx = S.want = S.top = S.left = 0;
-  S.file = null; S.dirty = false; S.undo = []; S.redo = [];
-}
-function newBuf() { bufStash(); B.push({}); alt = cb; cb = B.length - 1; resetBuf(); S.mode = 'NORMAL'; }
+function resetBuf() { workspace.resetCurrent(); }
+function newBuf() { workspace.add(); S.mode = 'NORMAL'; }
 function openFile(f) {
-  const i = B.findIndex((b, j) => sameFile(j === cb ? S.file : b.file, f));
+  const i = workspace.list().findIndex((entry) => sameFile(entry.doc.file, f));
   if (i >= 0) { bufGo(i); return; }
   if (!S.file && !S.dirty && S.lines.length === 1 && S.lines[0] === '') { load(f); return; }
   newBuf(); load(f);
 }
 function bufDelete(force) {
   if (S.dirty && !force) { S.msg = 'No write since last change (add ! to override)'; return; }
-  if (B.length === 1) { resetBuf(); return; }
-  B.splice(cb, 1);
-  if (alt === cb) alt = -1; else if (alt > cb) alt--;
-  cb = Math.min(cb, B.length - 1);
-  for (const k of BF) S[k] = B[cb][k];
+  if (workspace.size() === 1) { resetBuf(); return; }
+  workspace.removeCurrent();
   S.mode = 'NORMAL'; clamp();
 }
 function saveAll() {
-  bufStash();
   let n = 0;
-  for (let i = 0; i < B.length; i++) {
-    const b = B[i];
-    if (!b.dirty) continue;
-    if (!b.file) { S.msg = `Buffer ${i + 1} has no file name`; return false; }
-    try { fs.writeFileSync(b.file, b.lines.join('\n') + '\n'); b.dirty = false; n++; }
+  const entries = workspace.list();
+  for (let i = 0; i < entries.length; i++) {
+    const { doc } = entries[i];
+    if (!doc.dirty) continue;
+    if (!doc.file) { S.msg = `Buffer ${i + 1} has no file name`; return false; }
+    try { fs.writeFileSync(doc.file, doc.lines.join('\n') + '\n'); doc.dirty = false; n++; }
     catch (e) { S.msg = 'Write failed: ' + e.message; return false; }
   }
-  S.dirty = B[cb].dirty;
+  S.dirty = workspace.current().doc.dirty;
   S.msg = `${n} buffer(s) written`;
   return true;
 }
 function bufLine(C) {
-  const items = B.map((_, i) => ({ t: ` ${i + 1}:${bufName(i)}${bufDirty(i) ? '+' : ''} `, cur: i === cb }));
+  const entries = workspace.list();
+  const items = entries.map((_, i) => ({ t: ` ${i + 1}:${bufName(i)}${bufDirty(i) ? '+' : ''} `, cur: i === workspace.currentIndex() }));
   const width = (a, b) => items.slice(a, b + 1).reduce((n, it) => n + it.t.length, 0);
   let s = 0, used = 0, o = '';
-  while (s < cb && width(s, cb) > C) s++;
+  const current = workspace.currentIndex();
+  while (s < current && width(s, current) > C) s++;
   for (let i = s; i < items.length; i++) {
     if (used + items[i].t.length > C) break;
     used += items[i].t.length;
@@ -814,8 +873,8 @@ function shDone(code, cwd) {
   SH.busy = false; T.proc = null; T.partial = false;
   if (cwd) T.cwd = cwd;
   if (code) T.lines.push(`[exit ${code}]`);
-  const cb = SH.done; SH.done = null;
-  if (cb) cb(code);
+  const done = SH.done; SH.done = null;
+  if (done) done(code);
   scanErrors();
   render();
 }
@@ -1083,20 +1142,20 @@ function exCmd(c) {
       return;
     case 'e!': if (S.file) load(S.file); return;
     case 'enew': case 'new': newBuf(); return;
-    case 'bn': case 'bnext': bufGo((cb + 1) % B.length); return;
-    case 'bp': case 'bprev': case 'bN': bufGo((cb - 1 + B.length) % B.length); return;
+    case 'bn': case 'bnext': bufGo((workspace.currentIndex() + 1) % workspace.size()); return;
+    case 'bp': case 'bprev': case 'bN': bufGo((workspace.currentIndex() - 1 + workspace.size()) % workspace.size()); return;
     case 'b': case 'buffer': {
       let i = -1;
-      if (arg === '#') i = alt;
+      if (arg === '#') i = workspace.alternateIndex();
       else if (/^\d+$/.test(arg)) i = parseInt(arg, 10) - 1;
-      else if (arg) i = B.findIndex((_, j) => bufName(j).toLowerCase().includes(arg.toLowerCase()));
-      if (i < 0 || i >= B.length) S.msg = 'No such buffer: ' + (arg || '(none)'); else bufGo(i);
+      else if (arg) i = workspace.list().findIndex((_, j) => bufName(j).toLowerCase().includes(arg.toLowerCase()));
+      if (i < 0 || i >= workspace.size()) S.msg = 'No such buffer: ' + (arg || '(none)'); else bufGo(i);
       return;
     }
     case 'bd': case 'bdelete': bufDelete(false); return;
     case 'bd!': case 'bdelete!': bufDelete(true); return;
     case 'ls': case 'buffers': case 'files':
-      S.msg = B.map((_, i) => `${i === cb ? '*' : ''}${i + 1}:${bufName(i)}${bufDirty(i) ? '+' : ''}`).join('  ');
+      S.msg = workspace.list().map((_, i) => `${i === workspace.currentIndex() ? '*' : ''}${i + 1}:${bufName(i)}${bufDirty(i) ? '+' : ''}`).join('  ');
       return;
     case 'term': case 'terminal':
       T.open = true; T.focus = true;
@@ -1157,7 +1216,7 @@ function normalKey(k) {
   if (S.pend === 'g') {                                 // g + key becomes the two-character command 'gx'
     S.pend = '';
     if (k.length !== 1) { S.op = null; S.count = ''; return; }
-    if (!S.op && (k === 't' || k === 'T')) { S.count = ''; bufGo(k === 't' ? (cb + 1) % B.length : (cb - 1 + B.length) % B.length); return; }
+    if (!S.op && (k === 't' || k === 'T')) { S.count = ''; bufGo(k === 't' ? (workspace.currentIndex() + 1) % workspace.size() : (workspace.currentIndex() - 1 + workspace.size()) % workspace.size()); return; }
     k = 'g' + k;
   }
   if (k === 'ESC') { S.op = null; S.count = ''; S.pend = ''; return; }
@@ -1598,7 +1657,7 @@ function paint(y, seg, cols) {
 function render() {
   const R = out.rows || 24, C = out.columns || 80;
   const th = T.open ? Math.max(3, Math.min(T.h, R - 6)) : 0;
-  const bl = B.length > 1 ? 1 : 0;
+  const bl = workspace.size() > 1 ? 1 : 0;
   const eh = Math.max(1, R - 2 - bl - (T.open ? th + 1 : 0));
   clamp();
 
@@ -1640,7 +1699,7 @@ function render() {
     termCur = { r: eh + 1 + th + bl, c: prompt.length + T.cur - off + 1 };
   }
 
-  const left = ` ${S.mode}${S.mode === 'VISUAL' && S.vline ? ' LINE' : ''}  [${cb + 1}/${B.length}] ${S.file || "[No Name]"}${S.dirty ? ' [+]' : ''}`;
+  const left = ` ${S.mode}${S.mode === 'VISUAL' && S.vline ? ' LINE' : ''}  [${workspace.currentIndex() + 1}/${workspace.size()}] ${S.file || "[No Name]"}${S.dirty ? ' [+]' : ''}`;
   const right = `${S.count}${S.op || ''}  ${S.cy + 1}:${S.cx + 1}  ${Math.round(((S.cy + 1) / S.lines.length) * 100)}% `;
   rows.push('\x1b[7m' + (left + ' '.repeat(Math.max(1, C - left.length - right.length)) + right).slice(0, C) + '\x1b[0m');
   const base = (S.mode === 'COMMAND' ? ':' + S.cmd : S.mode === 'SEARCH' ? '/' + S.cmd : S.msg || S.hint).slice(0, C - 1);
