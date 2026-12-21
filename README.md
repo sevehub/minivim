@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/sevehub/minivim/refs/heads/main/minivim.js
 node minivim.js script.ps1
 ```
 ```
-wget https://raw.githubusercontent.com/sevehub/PowerShellUtils/refs/heads/main/minivim.js 
+wget https://raw.githubusercontent.com/sevehub/minivim/refs/heads/main/minivim.js 
 node minivim.js script.ps1
 ```
 
