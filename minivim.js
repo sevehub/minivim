@@ -22,13 +22,9 @@ const S = {
   hint: '', hud: false, keys: [], hudMax: 8, // keystroke heads-up display: on/off, recent keys, max shown
 };
 
-let T;
+let T, editor;
 
 // ---------------------------------------------------------------- helpers
-const cur = () => S.lines[S.cy];
-const firstNB = () => cur().search(/\S|$/);
-const shortCwd = () => path.basename(T.cwd) || T.cwd;
-
 class Chars {
   static cls(c, big = false) { return (/\s/.test(c) ? 0 : big || /\w/.test(c) ? 1 : 2); }
 }
@@ -96,66 +92,6 @@ class Words {
   }
 }
 
-function clamp() {
-  S.cy = Math.max(0, Math.min(S.lines.length - 1, S.cy));
-  const max = S.mode === 'INSERT' ? cur().length : Math.max(0, cur().length - 1);
-  S.cx = Math.max(0, Math.min(max, S.cx));
-}
-
-function snap() {
-  S.undo.push({ l: S.lines.slice(), cy: S.cy, cx: S.cx });
-  if (S.undo.length > 300) S.undo.shift();
-  S.redo = [];
-  S.dirty = true;
-}
-
-function restore(st) { S.lines = st.l; S.cy = st.cy; S.cx = st.cx; clamp(); S.want = S.cx; }
-
-function undo(n) {
-  for (let i = 0; i < n; i++) {
-    const st = S.undo.pop();
-    if (!st) { S.msg = 'Already at oldest change'; return; }
-    S.redo.push({ l: S.lines.slice(), cy: S.cy, cx: S.cx });
-    restore(st); S.dirty = true;
-  }
-}
-
-function redo(n) {
-  for (let i = 0; i < n; i++) {
-    const st = S.redo.pop();
-    if (!st) { S.msg = 'Already at newest change'; return; }
-    S.undo.push({ l: S.lines.slice(), cy: S.cy, cx: S.cx });
-    restore(st); S.dirty = true;
-  }
-}
-
-function enterInsert() { S.mode = 'INSERT'; }
-
-// ---------------------------------------------------------------- file io
-function load(f) {
-  S.file = f;
-  try {
-    const t = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n').replace(/\t/g, '  ');
-    S.lines = t.split('\n');
-    if (S.lines.length > 1 && S.lines[S.lines.length - 1] === '') S.lines.pop();
-    S.msg = `"${f}" ${S.lines.length}L`;
-  } catch {
-    S.lines = ['']; S.msg = `"${f}" [New]`;
-  }
-  S.cy = S.cx = S.want = S.top = S.left = 0;
-  S.dirty = false; S.undo = []; S.redo = [];
-}
-
-function save(f) {
-  if (!f) { S.msg = 'No file name'; return false; }
-  try {
-    fs.writeFileSync(f, S.lines.join('\n') + '\n');
-    S.file = f; S.dirty = false;
-    S.msg = `"${f}" ${S.lines.length}L written`;
-    return true;
-  } catch (e) { S.msg = 'Write failed: ' + e.message; return false; }
-}
-
 // ---------------------------------------------------------------- buffers
 class Document {
   constructor() {
@@ -218,143 +154,17 @@ class Workspace {
   anyDirty() { return this.entries.some(({ doc }) => doc.dirty); }
 }
 
-const workspace = new Workspace();
 const stateFields = {
   lines: 'doc', file: 'doc', dirty: 'doc', undo: 'doc', redo: 'doc',
   cy: 'view', cx: 'view', want: 'view', top: 'view', left: 'view',
 };
 Object.defineProperties(S, Object.fromEntries(Object.entries(stateFields).map(([field, part]) => [field, {
   enumerable: true,
-  get() { return workspace.current()[part][field]; },
-  set(value) { workspace.current()[part][field] = value; },
+  get() { return editor.workspace.current()[part][field]; },
+  set(value) { editor.workspace.current()[part][field] = value; },
 }])));
 
-const bufName = (i) => { const f = workspace.get(i).doc.file; return f ? path.basename(f) : '[No Name]'; };
-const bufDirty = (i) => workspace.get(i).doc.dirty;
-const anyDirty = () => workspace.anyDirty();
-function bufGo(i) {
-  if (!workspace.switchTo(i)) return;
-  S.mode = 'NORMAL'; S.op = null; S.count = ''; S.pend = '';
-  clamp();
-}
-function resetBuf() { workspace.resetCurrent(); }
-function newBuf() { workspace.add(); S.mode = 'NORMAL'; }
-function openFile(f) {
-  const i = workspace.list().findIndex((entry) => sameFile(entry.doc.file, f));
-  if (i >= 0) { bufGo(i); return; }
-  if (!S.file && !S.dirty && S.lines.length === 1 && S.lines[0] === '') { load(f); return; }
-  newBuf(); load(f);
-}
-function bufDelete(force) {
-  if (S.dirty && !force) { S.msg = 'No write since last change (add ! to override)'; return; }
-  if (workspace.size() === 1) { resetBuf(); return; }
-  workspace.removeCurrent();
-  S.mode = 'NORMAL'; clamp();
-}
-function saveAll() {
-  let n = 0;
-  const entries = workspace.list();
-  for (let i = 0; i < entries.length; i++) {
-    const { doc } = entries[i];
-    if (!doc.dirty) continue;
-    if (!doc.file) { S.msg = `Buffer ${i + 1} has no file name`; return false; }
-    try { fs.writeFileSync(doc.file, doc.lines.join('\n') + '\n'); doc.dirty = false; n++; }
-    catch (e) { S.msg = 'Write failed: ' + e.message; return false; }
-  }
-  S.dirty = workspace.current().doc.dirty;
-  S.msg = `${n} buffer(s) written`;
-  return true;
-}
-function bufLine(C) {
-  const entries = workspace.list();
-  const items = entries.map((_, i) => ({ t: ` ${i + 1}:${bufName(i)}${bufDirty(i) ? '+' : ''} `, cur: i === workspace.currentIndex() }));
-  const width = (a, b) => items.slice(a, b + 1).reduce((n, it) => n + it.t.length, 0);
-  let s = 0, used = 0, o = '';
-  const current = workspace.currentIndex();
-  while (s < current && width(s, current) > C) s++;
-  for (let i = s; i < items.length; i++) {
-    if (used + items[i].t.length > C) break;
-    used += items[i].t.length;
-    o += (items[i].cur ? '\x1b[7m' : '\x1b[90m') + items[i].t + '\x1b[0m';
-  }
-  return o;
-}
-
 // ---------------------------------------------------------------- ranges and PowerShell filters
-// Scripts started from minivim can read these to know what is being edited.
-function menv() {
-  return { ...process.env, MINIVIM_FILE: S.file ? path.resolve(S.file) : '', MINIVIM_LINE: String(S.cy + 1), MINIVIM_COL: String(S.cx + 1) };
-}
-
-function parseRange(c) {
-  const last = S.lines.length - 1;
-  const clampY = (n) => Math.max(0, Math.min(last, n));
-  const addr = (s) => {
-    if (s === '.') return S.cy;
-    if (s === '$') return last;
-    if (s === "'<") return S.vs ? clampY(S.vs.y1) : S.cy;
-    if (s === "'>") return S.vs ? clampY(S.vs.y2) : S.cy;
-    return clampY(parseInt(s, 10) - 1);
-  };
-  if (c[0] === '%') return { has: true, y1: 0, y2: last, rest: c.slice(1) };
-  const m = /^('<|'>|\.|\$|\d+)(?:,('<|'>|\.|\$|\d+))?/.exec(c);
-  if (!m) return { has: false, rest: c };
-  const a = addr(m[1]), b = m[2] ? addr(m[2]) : a;
-  return { has: true, y1: Math.min(a, b), y2: Math.max(a, b), rest: c.slice(m[0].length) };
-}
-
-function showErr(err) {
-  T.open = true;
-  for (const l of err.split(/\r?\n/)) T.lines.push(l);
-  S.msg = err.split(/\r?\n/)[0].slice(0, 200);
-}
-
-function filterRange(y1, y2, cmd) {
-  if (!cmd) { S.msg = 'Usage: :[range]!command   (the lines arrive on stdin, or in $input for PowerShell)'; return; }
-  S.msg = 'running...'; render();
-  const res = paneShell().filterSync(cmd, S.lines.slice(y1, y2 + 1).join('\n') + '\n');
-  if (res.err) { showErr(res.err); return; }
-  snap();
-  S.lines = S.lines.slice(0, y1).concat(res.lines, S.lines.slice(y2 + 1));
-  if (!S.lines.length) S.lines = [''];
-  S.cy = Math.min(y1, S.lines.length - 1); S.cx = 0; S.want = 0; clamp();
-  S.msg = `${y2 - y1 + 1} line(s) filtered, ${res.lines.length} line(s) returned`;
-}
-
-// :[range]w !cmd - send lines to a command, show its output in the pane, leave the buffer alone.
-function sendRange(y1, y2, cmd) {
-  if (!cmd) { S.msg = 'Usage: :[range]w !command'; return; }
-  S.msg = 'running...'; render();
-  const res = paneShell().filterSync(cmd, S.lines.slice(y1, y2 + 1).join('\n') + '\n');
-  if (res.err) { showErr(res.err); return; }
-  T.open = true; T.partial = false;
-  T.lines.push(`${shortCwd()}$ w !${cmd}`);
-  for (const l of res.lines) T.lines.push(l);
-  S.msg = `${res.lines.length} line(s) of output in the pane`;
-}
-
-function insertBelow(y, lines) {
-  if (!lines.length) { S.msg = 'Nothing to insert'; return; }
-  snap();
-  S.lines = S.lines.slice(0, y + 1).concat(lines, S.lines.slice(y + 1));
-  S.cy = y + 1; S.cx = firstNB(); clamp(); S.want = S.cx;
-  S.msg = `${lines.length} line(s) inserted`;
-}
-
-// :r !cmd - insert command output below the cursor line (no stdin).
-function readCmd(y, cmd) {
-  if (!cmd) { S.msg = 'Usage: :r !command'; return; }
-  S.msg = 'running...'; render();
-  const res = paneShell().filterSync(cmd, '');
-  if (res.err) { showErr(res.err); return; }
-  insertBelow(y, res.lines);
-}
-
-function readFile(y, f) {
-  if (!f) { S.msg = 'Usage: :r file'; return; }
-  try { insertBelow(y, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n').replace(/\t/g, '  ').replace(/\n$/, '').split('\n')); }
-  catch (e) { S.msg = 'Cannot read ' + f; }
-}
 
 // ---------------------------------------------------------------- motions
 class Motions {
@@ -450,17 +260,6 @@ class Motions {
   }
 }
 
-function motionCtx() { return { lines: S.lines, y: S.cy, x: S.cx, want: S.want, lastFind: S.lastFind }; }
-
-function move(k, n, raw) {
-  const m = Motions.resolve(k, n, raw, motionCtx());
-  if (!m) return false;
-  S.cy = m.y; S.cx = m.keep ? S.want : m.x;
-  clamp();
-  if (!m.keep) S.want = S.cx;
-  return true;
-}
-
 // ---------------------------------------------------------------- ranges / operators
 class Ranges {
   static order(a, b) { return (a.y < b.y || (a.y === b.y && a.x <= b.x)) ? [a, b] : [b, a]; }
@@ -490,59 +289,6 @@ class Ranges {
     }
     return { y1: a.y, x1: a.x, y2: b.y, x2: b.x + (m.inc ? 1 : 0) };
   }
-}
-
-function doOp(op, r) {
-  if (op.length === 2) { caseOp(op, r); return; }   // gu gU g~ g?
-  S.reg = { text: Ranges.extract(S.lines, r), lw: !!r.lw };
-  if (op === 'y') {
-    S.cy = r.y1; if (!r.lw) S.cx = r.x1;
-    S.msg = S.reg.text.length > 2 ? `${S.reg.text.length} lines yanked` : '';
-    clamp(); return;
-  }
-  snap();
-  const L = S.lines;
-  if (r.lw) {
-    if (op === 'c') {
-      L.splice(r.y1, r.y2 - r.y1 + 1, '');
-      S.cy = r.y1; S.cx = 0;
-    } else {
-      L.splice(r.y1, r.y2 - r.y1 + 1);
-      if (!L.length) L.push('');
-      S.cy = Math.min(r.y1, L.length - 1); S.cx = firstNB();
-    }
-  } else {
-    const tail = L[r.y2].slice(r.x2);
-    L.splice(r.y1, r.y2 - r.y1 + 1, L[r.y1].slice(0, r.x1) + tail);
-    S.cy = r.y1; S.cx = r.x1;
-  }
-  if (op === 'c') enterInsert();
-  clamp(); S.want = S.cx;
-}
-
-function paste(after) {
-  const r = S.reg;
-  if (!r.text.length) return;
-  snap();
-  const L = S.lines;
-  if (r.lw) {
-    const at = after ? S.cy + 1 : S.cy;
-    L.splice(at, 0, ...r.text);
-    S.cy = at; S.cx = firstNB();
-  } else {
-    const l = L[S.cy];
-    const at = after && l.length ? S.cx + 1 : S.cx;
-    const head = l.slice(0, at), tail = l.slice(at);
-    if (r.text.length === 1) {
-      L[S.cy] = head + r.text[0] + tail;
-      S.cx = at + r.text[0].length - 1;
-    } else {
-      const t = r.text;
-      L.splice(S.cy, 1, head + t[0], ...t.slice(1, -1), t[t.length - 1] + tail);
-      S.cy++; S.cx = 0;
-    }
-  }
-  clamp(); S.want = S.cx;
 }
 
 // ---------------------------------------------------------------- text objects
@@ -685,35 +431,7 @@ class TextObjects {
 }
 
 // gu gU g~ g? on a range.
-function caseOp(op, r) {
-  snap();
-  const flip = (c) => (c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase());
-  const rot = (c) => { const b = c <= 'Z' ? 65 : 97; return String.fromCharCode(((c.charCodeAt(0) - b + 13) % 26) + b); };
-  const f = op === 'gu' ? (t) => t.toLowerCase()
-    : op === 'gU' ? (t) => t.toUpperCase()
-      : op === 'g~' ? (t) => [...t].map(flip).join('')
-        : (t) => t.replace(/[A-Za-z]/g, rot);
-  const L = S.lines;
-  for (let y = r.y1; y <= r.y2; y++) {
-    const a = r.lw || y > r.y1 ? 0 : r.x1, b = r.lw || y < r.y2 ? L[y].length : r.x2;
-    L[y] = L[y].slice(0, a) + f(L[y].slice(a, b)) + L[y].slice(b);
-  }
-  S.cy = r.y1;
-  if (!r.lw) S.cx = r.x1;
-  clamp(); S.want = S.cx;
-}
-
 // * # g* g# : search for the word under (or after) the cursor; * and # match whole words only.
-function searchWord(dir, whole) {
-  const l = S.lines[S.cy], re = /\w+/g;
-  let m, w = null;
-  while ((m = re.exec(l))) if (m.index + m[0].length > S.cx) { w = m; break; }
-  if (!w) { S.msg = 'No word under cursor'; return; }
-  S.search = w[0]; S.sw = whole;
-  S.cx = w.index;
-  findNext(dir);
-}
-
 class Search {
   // Next occurrence of p in l at/after `from` (dir > 0) or at/before `from` (dir < 0), honouring whole-word mode.
   static occurrence(l, p, from, dir, whole) {
@@ -726,30 +444,8 @@ class Search {
   }
 }
 
-function findNext(dir) {
-  const p = S.search;
-  if (!p) return;
-  const L = S.lines, total = L.length;
-  for (let i = 0; i <= total; i++) {
-    const y = (((S.cy + dir * i) % total) + total) % total;
-    const l = L[y];
-    let x;
-    if (dir > 0) x = Search.occurrence(l, p, i === 0 ? S.cx + 1 : 0, 1, S.sw);
-    else x = i === 0 ? Search.occurrence(l, p, S.cx - 1, -1, S.sw) : Search.occurrence(l, p, l.length, -1, S.sw);
-    if (x >= 0) { S.cy = y; S.cx = x; S.want = x; return; }
-  }
-  S.msg = 'Pattern not found: ' + p;
-}
-
 // ---------------------------------------------------------------- shells (PowerShell and bash)
 const IS_WIN = process.platform === 'win32';
-
-// The shell that runs the buffer: by extension or shebang, '' when the file gives no hint.
-function fileKind() {
-  const f = S.file || '';
-  if (/\.(ps1|psm1|psd1)$/i.test(f) || /^#!.*\bpwsh\b/.test(S.lines[0] || '')) return 'pwsh';
-  return isShell() ? 'bash' : '';
-}
 
 class ErrorList {
   constructor() { this.errs = []; this.index = -1; }
@@ -868,6 +564,7 @@ class Pane {
   }
 
   interrupt() { (this.runningBackend || this.backend).interrupt(); }
+  dispose() { this.pwshBackend.dispose(); this.bashBackend.dispose(); }
 }
 
 class PwshBackend {
@@ -1092,180 +789,147 @@ class BashBackend {
   scriptLabel(mode) { return ({ check: 'dryrun', env: 'dryrun -env' })[mode] || 'run'; }
 }
 
-T = new Pane(
-  render,
-  menv,
-  (errs) => { S.msg = errs.length ? `${errs.length} error location(s) - :cn / :cp to jump` : ''; },
-  (message) => { S.msg = message; },
-);
-
 // The shell behind the pane and the filters: --shell=, :shell, the first file given, else the platform default.
-function paneShell() {
-  if (!T.shell) {
-    const order = IS_WIN ? [T.pwshBackend, T.bashBackend] : [T.bashBackend, T.pwshBackend];
-    T.setShell((order.find((backend) => backend.available()) || order[0]).name);
-  }
-  return T.backend;
-}
-
-function runFile(args, mode) {
-  if (!S.file) { S.msg = 'No file name (use :w name.ps1 or name.sh first)'; return; }
-  if (T.busy) { S.msg = 'A process is still running (focus the pane, Ctrl-C)'; return; }
-  const kind = fileKind();
-  const backend = kind ? T.backendFor(kind) : paneShell();
-  if (!backend.available()) { S.msg = (backend.name === 'bash' ? 'bash' : 'PowerShell (pwsh or powershell)') + ' not found on PATH'; return; }
-  if (S.dirty && !save(S.file)) return;
-  const spec = {
-    abs: path.resolve(S.file), args, shebangLine: S.lines[0] || '', env: menv(), cwd: T.cwd, mode,
-  };
-  T.open = true; T.partial = false;
-  T.lines.push(`${shortCwd()}$ ${backend.scriptLabel(mode)} ${S.file}${args && mode !== 'check' ? ' ' + args : ''}`);
-  T.runStart = T.lines.length;
-  T.errors.clear();
-  const started = backend.runScript(T, spec, mode);
-  if (backend.name === 'bash' && mode === 'env' && started) S.msg = 'DRY_RUN=1 is set - the script must honor it, otherwise it runs for real';
-  if (mode === 'confirm') T.focus = true;   // answers to the prompts are typed in the pane
-}
-
-// :dryrun - PowerShell: [-WhatIf|-Confirm] [args]; bash: [-env] [args].
-function dryRun(arg) {
-  const backend = T.backendFor(fileKind() || paneShell().name);
-  const run = backend.dryRun(arg);
-  runFile(run.args, run.mode);
-}
-
 function sameFile(a, b) {
   const n = (f) => (IS_WIN ? path.resolve(f).toLowerCase() : path.resolve(f));
   return !!a && !!b && n(a) === n(b);
 }
 
-function errJump(d) {
-  const e = T.errors.next(d);
-  if (!e) { S.msg = 'No error locations'; return; }
-  if (!sameFile(e.file, S.file)) {
-    if (!fs.existsSync(e.file)) { S.msg = 'Cannot open ' + e.file; return; }
-    openFile(e.file);
-  }
-  S.cy = Math.min(e.y, S.lines.length - 1); S.cx = e.x;
-  clamp(); S.want = S.cx;
-  S.msg = `error ${T.errors.index + 1}/${T.errors.errs.length}`;
-}
-
 // ---------------------------------------------------------------- ex commands
-function quit() { process.exit(0); }
-
 // Ctrl-Q: quits like :q on a clean buffer; on a modified one it arms for 3 s, and a second Ctrl-Q quits like :q!.
 const QUIT_MSG = 'Unsaved changes: Ctrl-Q again to discard, Ctrl-S to save';
-let quitArmed = false, quitTimer = null;
 
-function disarmQuit() {
-  if (!quitArmed) return;
-  quitArmed = false; clearTimeout(quitTimer);
-  if (S.msg === QUIT_MSG) S.msg = '';
-}
+class QuitGuard {
+  constructor(editor) { this.editor = editor; this.armed = false; this.timer = null; }
 
-function ctrlQ() {
-  if (quitArmed || !anyDirty()) quit();
-  quitArmed = true; S.msg = QUIT_MSG;
-  quitTimer = setTimeout(() => { disarmQuit(); render(); }, 3000);
-  if (quitTimer.unref) quitTimer.unref();
-}
-
-function exCmd(c) {
-  c = c.trim();
-  if (!c) return;
-  const rp = parseRange(c);
-  c = rp.rest.trim();
-  if (rp.has && !c) { S.cy = rp.y2; S.cx = firstNB(); clamp(); S.want = S.cx; return; }
-  if (c[0] === '!') {
-    const cmd = c.slice(1).trim();
-    if (rp.has) { filterRange(rp.y1, rp.y2, cmd); return; }
-    T.open = true; T.focus = true; T.run(cmd); return;
+  disarm() {
+    if (!this.armed) return;
+    this.armed = false; clearTimeout(this.timer);
+    if (S.msg === QUIT_MSG) S.msg = '';
   }
-  const [name, ...rest] = c.split(/\s+/);
-  const arg = rest.join(' ');
-  const y1 = rp.has ? rp.y1 : 0, y2 = rp.has ? rp.y2 : S.lines.length - 1;
-  switch (name) {
-    case 'w': case 'w!':
-      if (arg.startsWith('!')) { sendRange(y1, y2, arg.slice(1).trim()); return; }
-      save(arg || S.file); return;
-    case 'wa': case 'wall': saveAll(); return;
-    case 'r': case 'read':
-      if (arg.startsWith('!')) readCmd(rp.has ? rp.y2 : S.cy, arg.slice(1).trim());
-      else readFile(rp.has ? rp.y2 : S.cy, arg);
-      return;
-    case 'q': case 'qa': case 'qall':
-      if (anyDirty()) { S.msg = 'No write since last change (add ! to override)'; return; }
-      quit(); return;
-    case 'q!': case 'qa!': quit(); return;
-    case 'wq': case 'x':
-      if (save(arg || S.file)) {
-        if (anyDirty()) { S.msg = 'Other buffers have unsaved changes (:wqa saves all)'; return; }
-        quit();
+
+  ctrlQ() {
+    if (this.armed || !this.editor.anyDirty()) { this.editor.quit(); return; }
+    this.armed = true; S.msg = QUIT_MSG;
+    this.timer = setTimeout(() => { this.disarm(); this.editor.invalidate(); }, 3000);
+    if (this.timer.unref) this.timer.unref();
+  }
+}
+
+class StartupHint {
+  constructor(editor) { this.editor = editor; this.timer = null; }
+  start() {
+    S.hint = 'Ctrl-Q to quit';
+    this.timer = setTimeout(() => { S.hint = ''; this.editor.invalidate(); }, 5000);
+    if (this.timer.unref) this.timer.unref();
+  }
+}
+
+class ExCommands {
+  constructor(editor) {
+    this.editor = editor;
+    this.registry = new Map();
+    const add = (names, handler) => names.forEach((name) => this.registry.set(name, handler));
+    add(['w', 'w!'], (a, { y1, y2 }) => { if (a.startsWith('!')) this.editor.sendRange(y1, y2, a.slice(1).trim()); else this.editor.save(a || S.file); });
+    add(['wa', 'wall'], () => this.editor.saveAll());
+    add(['r', 'read'], (a, { rp }) => { if (a.startsWith('!')) this.editor.readCmd(rp.has ? rp.y2 : S.cy, a.slice(1).trim()); else this.editor.readFile(rp.has ? rp.y2 : S.cy, a); });
+    add(['q', 'qa', 'qall'], () => { if (this.editor.anyDirty()) S.msg = 'No write since last change (add ! to override)'; else this.editor.quit(); });
+    add(['q!', 'qa!'], () => this.editor.quit());
+    add(['wq', 'x'], (a) => {
+      if (this.editor.save(a || S.file)) {
+        if (this.editor.anyDirty()) { S.msg = 'Other buffers have unsaved changes (:wqa saves all)'; return; }
+        this.editor.quit();
       }
-      return;
-    case 'wqa': case 'xa': if (saveAll()) quit(); return;
-    case 'e': case 'edit':
-      if (arg) openFile(arg); else S.msg = 'Usage: :e file';
-      return;
-    case 'e!': if (S.file) load(S.file); return;
-    case 'enew': case 'new': newBuf(); return;
-    case 'bn': case 'bnext': bufGo((workspace.currentIndex() + 1) % workspace.size()); return;
-    case 'bp': case 'bprev': case 'bN': bufGo((workspace.currentIndex() - 1 + workspace.size()) % workspace.size()); return;
-    case 'b': case 'buffer': {
+    });
+    add(['wqa', 'xa'], () => { if (this.editor.saveAll()) this.editor.quit(); });
+    add(['e', 'edit'], (a) => { if (a) this.editor.openFile(a); else S.msg = 'Usage: :e file'; });
+    add(['e!'], () => { if (S.file) this.editor.load(S.file); });
+    add(['enew', 'new'], () => this.editor.newBuf());
+    add(['bn', 'bnext'], () => this.editor.bufGo((this.editor.workspace.currentIndex() + 1) % this.editor.workspace.size()));
+    add(['bp', 'bprev', 'bN'], () => this.editor.bufGo((this.editor.workspace.currentIndex() - 1 + this.editor.workspace.size()) % this.editor.workspace.size()));
+    add(['b', 'buffer'], (a) => {
       let i = -1;
-      if (arg === '#') i = workspace.alternateIndex();
-      else if (/^\d+$/.test(arg)) i = parseInt(arg, 10) - 1;
-      else if (arg) i = workspace.list().findIndex((_, j) => bufName(j).toLowerCase().includes(arg.toLowerCase()));
-      if (i < 0 || i >= workspace.size()) S.msg = 'No such buffer: ' + (arg || '(none)'); else bufGo(i);
-      return;
-    }
-    case 'bd': case 'bdelete': bufDelete(false); return;
-    case 'bd!': case 'bdelete!': bufDelete(true); return;
-    case 'ls': case 'buffers': case 'files':
-      S.msg = workspace.list().map((_, i) => `${i === workspace.currentIndex() ? '*' : ''}${i + 1}:${bufName(i)}${bufDirty(i) ? '+' : ''}`).join('  ');
-      return;
-    case 'term': case 'terminal':
-      T.open = true; T.focus = true;
-      if (arg) T.run(arg);
-      return;
-    case 'termclose': case 'tclose':
-      T.open = false; T.focus = false; return;
-    case 'hud':
-      if (/^\d+$/.test(arg)) {
-        toggleHud(true);
-        S.hudMax = Math.max(1, Math.min(20, parseInt(arg, 10)));
+      if (a === '#') i = this.editor.workspace.alternateIndex();
+      else if (/^\d+$/.test(a)) i = parseInt(a, 10) - 1;
+      else if (a) i = this.editor.workspace.list().findIndex((_, j) => this.editor.bufName(j).toLowerCase().includes(a.toLowerCase()));
+      if (i < 0 || i >= this.editor.workspace.size()) S.msg = 'No such buffer: ' + (a || '(none)'); else this.editor.bufGo(i);
+    });
+    add(['bd', 'bdelete'], () => this.editor.bufDelete(false));
+    add(['bd!', 'bdelete!'], () => this.editor.bufDelete(true));
+    add(['ls', 'buffers', 'files'], () => {
+      S.msg = this.editor.workspace.list().map((_, i) => `${i === this.editor.workspace.currentIndex() ? '*' : ''}${i + 1}:${this.editor.bufName(i)}${this.editor.bufDirty(i) ? '+' : ''}`).join('  ');
+    });
+    add(['term', 'terminal'], (a) => { this.editor.pane.open = true; this.editor.pane.focus = true; if (a) this.editor.pane.run(a); });
+    add(['termclose', 'tclose'], () => { this.editor.pane.open = false; this.editor.pane.focus = false; });
+    add(['hud'], (a) => {
+      if (/^\d+$/.test(a)) {
+        this.editor.hud.toggle(true);
+        S.hudMax = Math.max(1, Math.min(20, parseInt(a, 10)));
+        this.editor.hud.max = S.hudMax;
         S.msg = `HUD on, last ${S.hudMax} key(s)`;
-      } else toggleHud(arg === 'on' ? true : arg === 'off' ? false : undefined);
-      return;
-    case 'run': runFile(arg); return;
-    case 'dryrun': case 'dry': dryRun(arg); return;
-    case 'shell':
-      if (arg === 'pwsh' || arg === 'bash') {
-        if (T.busy) { S.msg = 'A process is still running'; return; }
-        T.setShell(arg); S.msg = 'pane shell: ' + arg;
-      } else S.msg = 'pane shell: ' + paneShell().name + '  (:shell pwsh|bash)';
-      return;
-    case 'cn': errJump(1); return;
-    case 'cp': errJump(-1); return;
-    case 'syntax': case 'syn': S.syn = arg === 'off' ? false : arg === 'on' ? true : null; return;
-    case 'resize': {
-      const n = parseInt(arg, 10);
-      if (n > 2) T.h = n; return;
+      } else this.editor.hud.toggle(a === 'on' ? true : a === 'off' ? false : undefined);
+    });
+    add(['run'], (a) => this.editor.runFile(a));
+    add(['dryrun', 'dry'], (a) => this.editor.dryRun(a));
+    add(['shell'], (a) => {
+      if (a === 'pwsh' || a === 'bash') {
+        if (this.editor.pane.busy) { S.msg = 'A process is still running'; return; }
+        this.editor.pane.setShell(a); S.msg = 'pane shell: ' + a;
+      } else S.msg = 'pane shell: ' + this.editor.paneShell().name + '  (:shell pwsh|bash)';
+    });
+    add(['cn'], () => this.editor.errJump(1));
+    add(['cp'], () => this.editor.errJump(-1));
+    add(['syntax', 'syn'], (a) => { S.syn = a === 'off' ? false : a === 'on' ? true : null; });
+    add(['resize'], (a) => { const n = parseInt(a, 10); if (n > 2) this.editor.pane.h = n; });
+  }
+
+  parseRange(c) {
+    const last = S.lines.length - 1;
+    const clampY = (n) => Math.max(0, Math.min(last, n));
+    const addr = (s) => {
+      if (s === '.') return S.cy;
+      if (s === '$') return last;
+      if (s === "'<") return S.vs ? clampY(S.vs.y1) : S.cy;
+      if (s === "'>") return S.vs ? clampY(S.vs.y2) : S.cy;
+      return clampY(parseInt(s, 10) - 1);
+    };
+    if (c[0] === '%') return { has: true, y1: 0, y2: last, rest: c.slice(1) };
+    const m = /^('<|'>|\.|\$|\d+)(?:,('<|'>|\.|\$|\d+))?/.exec(c);
+    if (!m) return { has: false, rest: c };
+    const a = addr(m[1]), b = m[2] ? addr(m[2]) : a;
+    return { has: true, y1: Math.min(a, b), y2: Math.max(a, b), rest: c.slice(m[0].length) };
+  }
+
+  execute(c) {
+    c = c.trim();
+    if (!c) return;
+    const rp = this.parseRange(c);
+    c = rp.rest.trim();
+    if (rp.has && !c) { S.cy = rp.y2; S.cx = this.editor.firstNB(); this.editor.clamp(); S.want = S.cx; return; }
+    if (c[0] === '!') {
+      const cmd = c.slice(1).trim();
+      if (rp.has) { this.editor.filterRange(rp.y1, rp.y2, cmd); return; }
+      T.open = true; T.focus = true; T.run(cmd); return;
     }
-    default:
-      if (/^\d+$/.test(name)) { S.cy = Math.max(0, Math.min(S.lines.length - 1, parseInt(name, 10) - 1)); S.cx = firstNB(); clamp(); return; }
-      S.msg = 'Not an editor command: ' + c;
+    const [name, ...rest] = c.split(/\s+/);
+    const arg = rest.join(' ');
+    const ctx = { rp, y1: rp.has ? rp.y1 : 0, y2: rp.has ? rp.y2 : S.lines.length - 1 };
+    const handler = this.registry.get(name);
+    if (handler) { handler(arg, ctx); return; }
+    if (/^\d+$/.test(name)) { S.cy = Math.max(0, Math.min(S.lines.length - 1, parseInt(name, 10) - 1)); S.cx = this.editor.firstNB(); this.editor.clamp(); return; }
+    S.msg = 'Not an editor command: ' + c;
   }
 }
 
 // ---------------------------------------------------------------- mode handlers
-function normalKey(k) {
+class NormalMode {
+  constructor() { this.name = 'NORMAL'; }
+  handle(editor, k) {
   if (S.pend === 'r') {
     S.pend = '';
     if (k.length === 1) {
-      const l = cur();
-      if (S.cx < l.length) { snap(); S.lines[S.cy] = l.slice(0, S.cx) + k + l.slice(S.cx + 1); }
+      const l = editor.cur();
+      if (S.cx < l.length) { editor.snap(); S.lines[S.cy] = l.slice(0, S.cx) + k + l.slice(S.cx + 1); }
     }
     S.count = ''; return;
   }
@@ -1278,13 +942,13 @@ function normalKey(k) {
     const kind = S.pend[1], op = S.op;
     S.pend = ''; S.op = null; S.count = '';
     const r = k.length === 1 ? TextObjects.find(kind, k, { lines: S.lines, y: S.cy, x: S.cx }) : null;
-    if (r) doOp(op, r); else S.msg = 'No such text object here';
+    if (r) editor.doOp(op, r); else S.msg = 'No such text object here';
     return;
   }
   if (S.pend === 'g') {                                 // g + key becomes the two-character command 'gx'
     S.pend = '';
     if (k.length !== 1) { S.op = null; S.count = ''; return; }
-    if (!S.op && (k === 't' || k === 'T')) { S.count = ''; bufGo(k === 't' ? (workspace.currentIndex() + 1) % workspace.size() : (workspace.currentIndex() - 1 + workspace.size()) % workspace.size()); return; }
+    if (!S.op && (k === 't' || k === 'T')) { S.count = ''; editor.bufGo(k === 't' ? (editor.workspace.currentIndex() + 1) % editor.workspace.size() : (editor.workspace.currentIndex() - 1 + editor.workspace.size()) % editor.workspace.size()); return; }
     k = 'g' + k;
   }
   if (k === 'ESC') { S.op = null; S.count = ''; S.pend = ''; return; }
@@ -1300,108 +964,111 @@ function normalKey(k) {
     S.op = null; S.count = '';
     if (k === op || (op.length === 2 && k === op[1])) {   // dd, guu, gUU, g~~, g??
       const y2 = Math.min(S.lines.length - 1, S.cy + tot - 1);
-      doOp(op, { y1: S.cy, y2, lw: true }); return;
+      editor.doOp(op, { y1: S.cy, y2, lw: true }); return;
     }
     let m;
-    if (op === 'c' && k === 'w' && Chars.cls(cur()[S.cx] || ' ')) {
+    if (op === 'c' && k === 'w' && Chars.cls(editor.cur()[S.cx] || ' ')) {
       let p = [S.cy, S.cx];
       for (let i = 0; i < tot; i++) p = Words.end(S.lines, p[0], i === 0 ? p[1] - 1 : p[1]);
       m = { y: p[0], x: p[1], inc: true };
     } else {
-      m = Motions.resolve(k, tot, raw, motionCtx());
+      m = Motions.resolve(k, tot, raw, editor.motionCtx());
       // dw on the last word of a line stops at the end of that line instead of joining the next one
       if (m && (k === 'w' || k === 'W') && m.y > S.cy) m = { y: m.y - 1, x: S.lines[m.y - 1].length };
     }
     if (!m) return;
-    doOp(op, Ranges.forMotion(S.lines, { y: S.cy, x: S.cx }, m));
+    editor.doOp(op, Ranges.forMotion(S.lines, { y: S.cy, x: S.cx }, m));
     return;
   }
 
   S.count = '';
   switch (k) {
-    case 'i': snap(); enterInsert(); return;
-    case 'a': snap(); if (cur().length) S.cx++; enterInsert(); return;
-    case 'I': snap(); S.cx = firstNB(); enterInsert(); return;
-    case 'A': snap(); S.cx = cur().length; enterInsert(); return;
+    case 'i': editor.snap(); editor.enterInsert(); return;
+    case 'a': editor.snap(); if (editor.cur().length) S.cx++; editor.enterInsert(); return;
+    case 'I': editor.snap(); S.cx = editor.firstNB(); editor.enterInsert(); return;
+    case 'A': editor.snap(); S.cx = editor.cur().length; editor.enterInsert(); return;
     case 'o': case 'O': {
-      snap();
-      const ind = cur().match(/^\s*/)[0];
+      editor.snap();
+      const ind = editor.cur().match(/^\s*/)[0];
       const at = k === 'o' ? S.cy + 1 : S.cy;
       S.lines.splice(at, 0, ind); S.cy = at; S.cx = ind.length;
-      enterInsert(); return;
+      editor.enterInsert(); return;
     }
     case 'x': case 'DEL':
-      if (cur().length) doOp('d', { y1: S.cy, x1: S.cx, y2: S.cy, x2: Math.min(cur().length, S.cx + n) });
+      if (editor.cur().length) editor.doOp('d', { y1: S.cy, x1: S.cx, y2: S.cy, x2: Math.min(editor.cur().length, S.cx + n) });
       return;
     case 'X':
-      if (S.cx > 0) doOp('d', { y1: S.cy, x1: Math.max(0, S.cx - n), y2: S.cy, x2: S.cx });
+      if (S.cx > 0) editor.doOp('d', { y1: S.cy, x1: Math.max(0, S.cx - n), y2: S.cy, x2: S.cx });
       return;
-    case 'D': doOp('d', { y1: S.cy, x1: S.cx, y2: S.cy, x2: cur().length }); return;
-    case 'C': doOp('c', { y1: S.cy, x1: S.cx, y2: S.cy, x2: cur().length }); return;
-    case 's': doOp('c', { y1: S.cy, x1: S.cx, y2: S.cy, x2: Math.min(cur().length, S.cx + n) }); return;
-    case 'S': doOp('c', { y1: S.cy, y2: Math.min(S.lines.length - 1, S.cy + n - 1), lw: true }); return;
-    case 'Y': doOp('y', { y1: S.cy, y2: Math.min(S.lines.length - 1, S.cy + n - 1), lw: true }); return;
+    case 'D': editor.doOp('d', { y1: S.cy, x1: S.cx, y2: S.cy, x2: editor.cur().length }); return;
+    case 'C': editor.doOp('c', { y1: S.cy, x1: S.cx, y2: S.cy, x2: editor.cur().length }); return;
+    case 's': editor.doOp('c', { y1: S.cy, x1: S.cx, y2: S.cy, x2: Math.min(editor.cur().length, S.cx + n) }); return;
+    case 'S': editor.doOp('c', { y1: S.cy, y2: Math.min(S.lines.length - 1, S.cy + n - 1), lw: true }); return;
+    case 'Y': editor.doOp('y', { y1: S.cy, y2: Math.min(S.lines.length - 1, S.cy + n - 1), lw: true }); return;
     case 'd': case 'y': case 'c': S.op = k; S.opn = n; return;
-    case 'p': paste(true); return;
-    case 'P': paste(false); return;
-    case 'u': undo(n); return;
-    case 'C-r': redo(n); return;
+    case 'p': editor.paste(true); return;
+    case 'P': editor.paste(false); return;
+    case 'u': editor.undo(n); return;
+    case 'C-r': editor.redo(n); return;
     case 'r': S.pend = 'r'; return;
     case 'J':
       if (S.cy < S.lines.length - 1) {
-        snap();
-        const a = cur().replace(/\s+$/, ''), b = S.lines[S.cy + 1].trimStart();
+        editor.snap();
+        const a = editor.cur().replace(/\s+$/, ''), b = S.lines[S.cy + 1].trimStart();
         S.cx = a.length;
         S.lines.splice(S.cy, 2, a + (b ? ' ' : '') + b);
-        clamp();
+        editor.clamp();
       }
       return;
     case 'v': case 'V': S.mode = 'VISUAL'; S.vline = k === 'V'; S.anchor = { y: S.cy, x: S.cx }; return;
     case ':': S.mode = 'COMMAND'; S.cmd = ''; return;
     case '/': S.mode = 'SEARCH'; S.cmd = ''; return;
-    case 'n': findNext(1); return;
-    case 'N': findNext(-1); return;
+    case 'n': editor.findNext(1); return;
+    case 'N': editor.findNext(-1); return;
     case 'gi': {
-      snap();
-      if (S.lastIns) { S.cy = Math.min(S.lines.length - 1, S.lastIns.y); S.cx = Math.min(cur().length, S.lastIns.x); }
-      enterInsert(); return;
+      editor.snap();
+      if (S.lastIns) { S.cy = Math.min(S.lines.length - 1, S.lastIns.y); S.cx = Math.min(editor.cur().length, S.lastIns.x); }
+      editor.enterInsert(); return;
     }
-    case 'gI': snap(); S.cx = 0; enterInsert(); return;
+    case 'gI': editor.snap(); S.cx = 0; editor.enterInsert(); return;
     case 'gv':
       if (S.lastVis) {
         S.mode = 'VISUAL'; S.vline = S.lastVis.vl; S.anchor = { ...S.lastVis.a };
-        S.cy = Math.min(S.lines.length - 1, S.lastVis.c.y); S.cx = S.lastVis.c.x; clamp();
+        S.cy = Math.min(S.lines.length - 1, S.lastVis.c.y); S.cx = S.lastVis.c.x; editor.clamp();
       }
       return;
     case 'gJ':
-      if (S.cy < S.lines.length - 1) { snap(); const a = cur(); S.cx = a.length; S.lines.splice(S.cy, 2, a + S.lines[S.cy + 1]); clamp(); }
+      if (S.cy < S.lines.length - 1) { editor.snap(); const a = editor.cur(); S.cx = a.length; S.lines.splice(S.cy, 2, a + S.lines[S.cy + 1]); editor.clamp(); }
       return;
     case 'gu': case 'gU': case 'g~': case 'g?': S.op = k; S.opn = n; return;
     case 'gp': case 'gP':
-      paste(k === 'gp');
+      editor.paste(k === 'gp');
       if (S.reg.lw) { S.cy = Math.min(S.lines.length - 1, S.cy + S.reg.text.length); S.cx = 0; } else if (S.reg.text.length === 1) S.cx++;
-      clamp(); S.want = S.cx; return;
+      editor.clamp(); S.want = S.cx; return;
     case 'ga': {
-      const c = cur()[S.cx];
+      const c = editor.cur()[S.cx];
       S.msg = c ? `<${c}> ${c.codePointAt(0)}, Hex ${c.codePointAt(0).toString(16).padStart(2, '0')}` : 'NUL';
       return;
     }
-    case '*': case '#': searchWord(k === '*' ? 1 : -1, true); return;
-    case 'g*': case 'g#': searchWord(k === 'g*' ? 1 : -1, false); return;
+    case '*': case '#': editor.searchWord(k === '*' ? 1 : -1, true); return;
+    case 'g*': case 'g#': editor.searchWord(k === 'g*' ? 1 : -1, false); return;
     case '~': {
-      const l = cur();
-      if (l.length) { const e = Math.min(l.length, S.cx + n); caseOp('g~', { y1: S.cy, x1: S.cx, y2: S.cy, x2: e }); S.cx = Math.min(l.length - 1, e); S.want = S.cx; }
+      const l = editor.cur();
+      if (l.length) { const e = Math.min(l.length, S.cx + n); editor.caseOp('g~', { y1: S.cy, x1: S.cx, y2: S.cy, x2: e }); S.cx = Math.min(l.length - 1, e); S.want = S.cx; }
       return;
     }
     case 'C-c': S.msg = 'Ctrl-Q or :q to quit'; return;
-    default: move(k, n, raw);
+    default: editor.move(k, n, raw);
+  }
   }
 }
 
-function insertKey(k) {
-  const l = cur();
+class InsertMode {
+  constructor() { this.name = 'INSERT'; }
+  handle(editor, k) {
+  const l = editor.cur();
   switch (k) {
-    case 'ESC': S.lastIns = { y: S.cy, x: S.cx }; S.mode = 'NORMAL'; S.cx = Math.max(0, S.cx - 1); clamp(); S.want = S.cx; return;
+    case 'ESC': S.lastIns = { y: S.cy, x: S.cx }; S.mode = 'NORMAL'; S.cx = Math.max(0, S.cx - 1); editor.clamp(); S.want = S.cx; return;
     case 'ENTER': {
       const ind = l.match(/^\s*/)[0];
       S.lines.splice(S.cy, 1, l.slice(0, S.cx), ind + l.slice(S.cx));
@@ -1421,8 +1088,8 @@ function insertKey(k) {
     case 'TAB': S.lines[S.cy] = l.slice(0, S.cx) + '  ' + l.slice(S.cx); S.cx += 2; return;
     case 'LEFT': S.cx = Math.max(0, S.cx - 1); return;
     case 'RIGHT': S.cx = Math.min(l.length, S.cx + 1); return;
-    case 'UP': S.cy = Math.max(0, S.cy - 1); clamp(); return;
-    case 'DOWN': S.cy = Math.min(S.lines.length - 1, S.cy + 1); clamp(); return;
+    case 'UP': S.cy = Math.max(0, S.cy - 1); editor.clamp(); return;
+    case 'DOWN': S.cy = Math.min(S.lines.length - 1, S.cy + 1); editor.clamp(); return;
     case 'HOME': S.cx = 0; return;
     case 'END': S.cx = l.length; return;
     default:
@@ -1430,9 +1097,12 @@ function insertKey(k) {
         S.lines[S.cy] = l.slice(0, S.cx) + k + l.slice(S.cx); S.cx += k.length;
       }
   }
+  }
 }
 
-function visualKey(k) {
+class VisualMode {
+  constructor() { this.name = 'VISUAL'; }
+  handle(editor, k) {
   if (/^[fFtT]$/.test(S.pend)) { const t = S.pend; S.pend = ''; if (k.length !== 1) return; S.lastFind = { t, ch: k }; k = '@' + t + k; }
   if (S.pend === 'g') { S.pend = ''; if (k.length !== 1) return; k = 'g' + k; }
   if (k === 'ESC' || (k === 'v' && !S.vline) || (k === 'V' && S.vline)) { S.mode = 'NORMAL'; S.count = ''; return; }
@@ -1449,13 +1119,13 @@ function visualKey(k) {
     const r = Ranges.get(S.anchor, { y: S.cy, x: S.cx }, lw, true);
     if (!lw && S.lines[r.y2].length === 0 && r.y2 < S.lines.length - 1) { r.y2++; r.x2 = 0; }   // ending on an empty line includes its newline
     S.mode = 'NORMAL';
-    doOp(k === 'x' || k === 'D' || k === 'X' ? 'd' : k.toLowerCase(), r);
+    editor.doOp(k === 'x' || k === 'D' || k === 'X' ? 'd' : k.toLowerCase(), r);
     return;
   }
   if (k === 'gu' || k === 'gU' || k === 'g~' || k === 'g?' || k === 'u' || k === 'U' || k === '~') {
     const op = k.length === 2 ? k : k === 'u' ? 'gu' : k === 'U' ? 'gU' : 'g~';
     const r = Ranges.get(S.anchor, { y: S.cy, x: S.cx }, S.vline, true);
-    S.mode = 'NORMAL'; caseOp(op, r); return;
+    S.mode = 'NORMAL'; editor.caseOp(op, r); return;
   }
   if (k === 'o') {
     const t = { y: S.cy, x: S.cx };
@@ -1466,41 +1136,26 @@ function visualKey(k) {
     S.vs = { y1: a.y, y2: b.y };
     S.mode = 'COMMAND'; S.cmd = "'<,'>"; return;
   }
-  move(k, n, raw);
+  editor.move(k, n, raw);
+  }
 }
 
-function cmdKey(k) {
+class CommandLineMode {
+  constructor(name) { this.name = name; }
+  handle(editor, k) {
   if (k === 'ESC' || (k === 'BS' && !S.cmd)) { S.mode = 'NORMAL'; S.cmd = ''; return; }
   if (k === 'BS') { S.cmd = S.cmd.slice(0, -1); return; }
   if (k === 'ENTER') {
     const c = S.cmd, m = S.mode;
     S.cmd = ''; S.mode = 'NORMAL';
-    if (m === 'SEARCH') { if (c) { S.search = c; S.sw = false; } findNext(1); } else exCmd(c);
+    if (m === 'SEARCH') { if (c) { S.search = c; S.sw = false; } editor.findNext(1); } else editor.exCommands.execute(c);
     return;
   }
   if (k.length >= 1 && !/^[A-Z]{2,}$/.test(k) && !k.startsWith('C-')) S.cmd += k;
 }
-
-function onKey(k) {
-  if (!(k === 'C-q' && !(T.focus && T.open))) disarmQuit();
-  if (S.mode !== 'COMMAND' && S.mode !== 'SEARCH') S.msg = '';
-  if (k === 'F2') { toggleHud(); return; }
-  if (S.hud && !(T.focus && T.open)) hudPush(k);   // pane keystrokes are never recorded
-  if (k === 'F5' || k === 'F6') { if (S.mode === 'INSERT') { S.mode = 'NORMAL'; clamp(); } if (k === 'F6') dryRun(''); else runFile(''); return; }
-  if (k === 'C-w') { if (T.open) T.focus = !T.focus; else S.msg = 'No terminal open (:term)'; return; }
-  if (T.focus && T.open) return T.handleKey(k);
-  if (k === 'C-q') { ctrlQ(); return; }
-  if (k === 'C-s') { save(S.file); return; }
-  switch (S.mode) {
-    case 'NORMAL': return normalKey(k);
-    case 'INSERT': return insertKey(k);
-    case 'VISUAL':
-      visualKey(k);
-      if (S.mode === 'VISUAL') S.lastVis = { a: { ...S.anchor }, c: { y: S.cy, x: S.cx }, vl: S.vline };   // for gv
-      return;
-    default: return cmdKey(k);
-  }
 }
+
+function onKey(k) { return editor.handleKey(k); }
 
 // ---------------------------------------------------------------- input parsing
 class KeyParser {
@@ -1538,50 +1193,43 @@ const HUD_NAMES = { ESC: 'Esc', ENTER: 'Enter', BS: 'Bksp', TAB: 'Tab', DEL: 'De
   LEFT: 'Left', RIGHT: 'Right', HOME: 'Home', END: 'End', ' ': 'Spc', UNKNOWN: '?' };
 // Keycap colours by the mode that was active when the key was pressed.
 const HUD_COLORS = { NORMAL: '\x1b[44;97m', INSERT: '\x1b[42;30m', VISUAL: '\x1b[45;97m', COMMAND: '\x1b[43;30m', SEARCH: '\x1b[46;30m' };
-let hudTimer = null;
-
 function keyLabel(k) {
   if (HUD_NAMES[k]) return HUD_NAMES[k];
   return k.startsWith('C-') ? '^' + k.slice(2).toUpperCase() : k;
 }
 
-function toggleHud(on) {
-  S.hud = on === undefined ? !S.hud : on;
-  S.keys = [];
-  S.msg = 'HUD ' + (S.hud ? 'on' : 'off');
-}
+class Hud {
+  constructor(editor) { this.editor = editor; this.keys = editor.state.keys; this.max = editor.state.hudMax; this.timer = null; }
 
-// Keeps the last S.hudMax keys (:hud N); they fade out 2.5 s after the final keystroke.
-function hudPush(k) {
-  S.keys.push({ t: keyLabel(k), m: S.mode });
-  if (S.keys.length > S.hudMax) S.keys.splice(0, S.keys.length - S.hudMax);
-  clearTimeout(hudTimer);
-  hudTimer = setTimeout(() => { S.keys = []; render(); }, 2500);
-  if (hudTimer.unref) hudTimer.unref();
-}
-
-// Right-aligns the recent keys as inverse-video keycaps on the bottom line.
-function withHud(base, C) {
-  const room = C - base.length - 2;
-  const caps = [];
-  let used = 0;
-  for (let i = S.keys.length - 1; i >= 0; i--) {
-    const w = S.keys[i].t.length + 3;
-    if (used + w > room) break;
-    used += w; caps.unshift(S.keys[i]);
+  toggle(on) {
+    S.hud = on === undefined ? !S.hud : on;
+    S.keys = []; this.keys = S.keys;
+    S.msg = 'HUD ' + (S.hud ? 'on' : 'off');
   }
-  if (!caps.length) return base;
-  const styled = caps.map((k) => (HUD_COLORS[k.m] || '\x1b[7m') + ' ' + k.t + ' \x1b[0m').join(' ');
-  return base + ' '.repeat(C - 1 - base.length - (used - 1)) + styled;
-}
 
-function inSel(y, x) {
-  const [a, b] = Ranges.order(S.anchor, { y: S.cy, x: S.cx });
-  if (y < a.y || y > b.y) return false;
-  if (S.vline) return true;
-  if (y === a.y && x < a.x) return false;
-  if (y === b.y && x > b.x) return false;
-  return true;
+  record(k) {
+    this.keys = S.keys;
+    this.max = S.hudMax;
+    this.keys.push({ t: keyLabel(k), m: S.mode });
+    if (this.keys.length > this.max) this.keys.splice(0, this.keys.length - this.max);
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => { S.keys = []; this.keys = S.keys; this.editor.invalidate(); }, 2500);
+    if (this.timer.unref) this.timer.unref();
+  }
+
+  compose(base, C) {
+    const room = C - base.length - 2;
+    const caps = [];
+    let used = 0;
+    for (let i = S.keys.length - 1; i >= 0; i--) {
+      const w = S.keys[i].t.length + 3;
+      if (used + w > room) break;
+      used += w; caps.unshift(S.keys[i]);
+    }
+    if (!caps.length) return base;
+    const styled = caps.map((k) => (HUD_COLORS[k.m] || '\x1b[7m') + ' ' + k.t + ' \x1b[0m').join(' ');
+    return base + ' '.repeat(C - 1 - base.length - (used - 1)) + styled;
+  }
 }
 
 const PS_KW = new Set(['if', 'elseif', 'else', 'foreach', 'for', 'while', 'do', 'until', 'switch', 'function', 'filter',
@@ -1647,12 +1295,6 @@ const SH_BI = new Set(['echo', 'cd', 'export', 'local', 'readonly', 'declare', '
   'exit', 'source', '.', 'eval', 'exec', 'read', 'printf', 'test', 'trap', 'alias', 'let', 'break', 'continue', 'pushd',
   'popd', 'wait', 'kill', 'umask', 'getopts', 'shopt', 'command', 'builtin', 'type', 'mapfile', 'readarray']);
 
-function isShell() {
-  const f = S.file || '';
-  if (/\.(sh|bash|zsh|ksh|bats)$/i.test(f) || /(^|[\\/])(\.bashrc|\.bash_profile|\.bash_aliases|\.profile|\.zshrc|PKGBUILD)$/.test(f)) return true;
-  return /^#!.*\b(ba|z|k|da|a)?sh\b/.test(S.lines[0] || '');
-}
-
 // Per-character colour codes for one shell line. st carries an open heredoc ({term, strip}) across lines.
 class ShellHighlighter {
   static colorize(line, st) {
@@ -1710,24 +1352,15 @@ class ShellHighlighter {
   }
 }
 
-// Compose syntax colours with the visual-mode selection (inverse video).
-function paint(y, seg, cols) {
-  let o = '', prev = '';
-  for (let j = 0; j < seg.length; j++) {
-    const x = S.left + j;
-    const code = (S.mode === 'VISUAL' && inSel(y, x) ? '\x1b[7m' : '') + (cols[x] || '');
-    if (code !== prev) { o += '\x1b[0m' + code; prev = code; }
-    o += seg[j];
-  }
-  return o + (prev ? '\x1b[0m' : '');
-}
+class Renderer {
+  constructor(stream) { this.out = stream; }
 
-function render() {
-  const R = out.rows || 24, C = out.columns || 80;
-  const th = T.open ? Math.max(3, Math.min(T.h, R - 6)) : 0;
-  const bl = workspace.size() > 1 ? 1 : 0;
-  const eh = Math.max(1, R - 2 - bl - (T.open ? th + 1 : 0));
-  clamp();
+  draw(editor) {
+  const R = this.out.rows || 24, C = this.out.columns || 80;
+  const th = editor.pane.open ? Math.max(3, Math.min(editor.pane.h, R - 6)) : 0;
+  const bl = editor.workspace.size() > 1 ? 1 : 0;
+  const eh = Math.max(1, R - 2 - bl - (editor.pane.open ? th + 1 : 0));
+  editor.clamp();
 
   const gw = String(S.lines.length).length + 1;
   const tw = Math.max(1, C - gw);
@@ -1737,8 +1370,8 @@ function render() {
   if (S.cx >= S.left + tw) S.left = S.cx - tw + 1;
 
   const rows = [];
-  if (bl) rows.push(bufLine(C));
-  const kind = fileKind();
+  if (bl) rows.push(this.bufLine(C, editor));
+  const kind = editor.fileKind();
   const syn = S.syn === null ? !!kind : S.syn;
   const Highlighter = kind === 'bash' ? ShellHighlighter : PowerShellHighlighter;
   let blk = false;
@@ -1750,73 +1383,507 @@ function render() {
     const seg = S.lines[y].slice(S.left, S.left + tw);
     let cols = [];
     if (syn) { const r = Highlighter.colorize(S.lines[y], blk); cols = r.col; blk = r.inBlock; }
-    rows.push('\x1b[90m' + num + '\x1b[0m' + paint(y, seg, cols));
+    rows.push('\x1b[90m' + num + '\x1b[0m' + this.paint(y, seg, cols));
   }
 
   let termCur = null;
-  if (T.open) {
-    const title = ` TERMINAL  ${T.cwd}${T.proc ? '  [running]' : ''}${T.focus ? '  (Esc: back to editor)' : '  (Ctrl-W: focus)'} `;
-    rows.push('\x1b[7m' + (T.focus ? '\x1b[1m' : '') + title.slice(0, C).padEnd(C) + '\x1b[0m');
-    const show = T.lines.slice(-(th - 1));
+  if (editor.pane.open) {
+    const title = ` TERMINAL  ${editor.pane.cwd}${editor.pane.proc ? '  [running]' : ''}${editor.pane.focus ? '  (Esc: back to editor)' : '  (Ctrl-W: focus)'} `;
+    rows.push('\x1b[7m' + (editor.pane.focus ? '\x1b[1m' : '') + title.slice(0, C).padEnd(C) + '\x1b[0m');
+    const show = editor.pane.lines.slice(-(th - 1));
     while (show.length < th - 1) show.unshift('');
     for (const l of show) rows.push(l.slice(0, C));
-    const prompt = T.proc ? '> ' : shortCwd() + '$ ';
-    const full = prompt + T.input;
-    const off = Math.max(0, prompt.length + T.cur - (C - 1));
+    const prompt = editor.pane.proc ? '> ' : editor.shortCwd() + '$ ';
+    const full = prompt + editor.pane.input;
+    const off = Math.max(0, prompt.length + editor.pane.cur - (C - 1));
     rows.push('\x1b[32m' + full.slice(off, off + C - 1).replace(prompt, '\x1b[32m' + prompt + '\x1b[0m') + '\x1b[0m');
-    termCur = { r: eh + 1 + th + bl, c: prompt.length + T.cur - off + 1 };
+    termCur = { r: eh + 1 + th + bl, c: prompt.length + editor.pane.cur - off + 1 };
   }
 
-  const left = ` ${S.mode}${S.mode === 'VISUAL' && S.vline ? ' LINE' : ''}  [${workspace.currentIndex() + 1}/${workspace.size()}] ${S.file || "[No Name]"}${S.dirty ? ' [+]' : ''}`;
+  const left = ` ${S.mode}${S.mode === 'VISUAL' && S.vline ? ' LINE' : ''}  [${editor.workspace.currentIndex() + 1}/${editor.workspace.size()}] ${S.file || "[No Name]"}${S.dirty ? ' [+]' : ''}`;
   const right = `${S.count}${S.op || ''}  ${S.cy + 1}:${S.cx + 1}  ${Math.round(((S.cy + 1) / S.lines.length) * 100)}% `;
   rows.push('\x1b[7m' + (left + ' '.repeat(Math.max(1, C - left.length - right.length)) + right).slice(0, C) + '\x1b[0m');
   const base = (S.mode === 'COMMAND' ? ':' + S.cmd : S.mode === 'SEARCH' ? '/' + S.cmd : S.msg || S.hint).slice(0, C - 1);
-  rows.push(S.hud ? withHud(base, C) : base);
+  rows.push(S.hud ? editor.hud.compose(base, C) : base);
 
   let cr, cc;
-  if (T.focus && T.open) { cr = termCur.r; cc = termCur.c; }
+  if (editor.pane.focus && editor.pane.open) { cr = termCur.r; cc = termCur.c; }
   else if (S.mode === 'COMMAND' || S.mode === 'SEARCH') { cr = R; cc = Math.min(C, S.cmd.length + 2); }
   else { cr = S.cy - S.top + 1 + bl; cc = gw + S.cx - S.left + 1; }
 
-  out.write('\x1b[?25l\x1b[H' + rows.map((r) => r + '\x1b[K').join('\r\n') + `\x1b[${cr};${Math.max(1, cc)}H\x1b[?25h`);
+  this.out.write('\x1b[?25l\x1b[H' + rows.map((r) => r + '\x1b[K').join('\r\n') + `\x1b[${cr};${Math.max(1, cc)}H\x1b[?25h`);
+  }
+
+  bufLine(C, editor) {
+    const entries = editor.workspace.list();
+    const items = entries.map((_, i) => ({ t: ` ${i + 1}:${editor.bufName(i)}${editor.bufDirty(i) ? '+' : ''} `, cur: i === editor.workspace.currentIndex() }));
+    const width = (a, b) => items.slice(a, b + 1).reduce((n, it) => n + it.t.length, 0);
+    let s = 0, used = 0, o = '';
+    const current = editor.workspace.currentIndex();
+    while (s < current && width(s, current) > C) s++;
+    for (let i = s; i < items.length; i++) {
+      if (used + items[i].t.length > C) break;
+      used += items[i].t.length;
+      o += (items[i].cur ? '\x1b[7m' : '\x1b[90m') + items[i].t + '\x1b[0m';
+    }
+    return o;
+  }
+
+  paint(y, seg, cols) {
+    let o = '', prev = '';
+    for (let j = 0; j < seg.length; j++) {
+      const x = S.left + j;
+      const code = (S.mode === 'VISUAL' && this.inSel(y, x) ? '\x1b[7m' : '') + (cols[x] || '');
+      if (code !== prev) { o += '\x1b[0m' + code; prev = code; }
+      o += seg[j];
+    }
+    return o + (prev ? '\x1b[0m' : '');
+  }
+
+  inSel(y, x) {
+    const [a, b] = Ranges.order(S.anchor, { y: S.cy, x: S.cx });
+    if (y < a.y || y > b.y) return false;
+    if (S.vline) return true;
+    if (y === a.y && x < a.x) return false;
+    if (y === b.y && x > b.x) return false;
+    return true;
+  }
+
 }
 
 // ---------------------------------------------------------------- main
-let cleaned = false;
+class Editor {
+  constructor(state, workspace, output) {
+    this.state = state;
+    this.workspace = workspace;
+    this.pendingRender = false;
+    this.renderer = new Renderer(output);
+    this.pane = new Pane(
+      () => this.invalidate(),
+      () => this.menv(),
+      (errs) => { this.state.msg = errs.length ? `${errs.length} error location(s) - :cn / :cp to jump` : ''; },
+      (message) => { this.state.msg = message; },
+    );
+    this.modes = new Map([
+      ['NORMAL', new NormalMode()], ['INSERT', new InsertMode()], ['VISUAL', new VisualMode()],
+      ['COMMAND', new CommandLineMode('COMMAND')], ['SEARCH', new CommandLineMode('SEARCH')],
+    ]);
+    this.hud = new Hud(this);
+    this.quitGuard = new QuitGuard(this);
+    this.startupHint = new StartupHint(this);
+    this.exCommands = new ExCommands(this);
+    this.cleaned = false;
+  }
+
+  get mode() { return this.state.mode; }
+  set mode(value) { this.state.mode = value; }
+  get register() { return this.state.reg; }
+  get search() { return this.state.search; }
+  set search(value) { this.state.search = value; }
+  get sw() { return this.state.sw; }
+  set sw(value) { this.state.sw = value; }
+  get lastFind() { return this.state.lastFind; }
+  set lastFind(value) { this.state.lastFind = value; }
+  get lastIns() { return this.state.lastIns; }
+  set lastIns(value) { this.state.lastIns = value; }
+  get lastVis() { return this.state.lastVis; }
+  set lastVis(value) { this.state.lastVis = value; }
+
+  quit() { process.exit(0); }
+
+  cur() { return S.lines[S.cy]; }
+  firstNB() { return this.cur().search(/\S|$/); }
+  shortCwd() { return path.basename(this.pane.cwd) || this.pane.cwd; }
+  bufName(i) { const f = this.workspace.get(i).doc.file; return f ? path.basename(f) : '[No Name]'; }
+  bufDirty(i) { return this.workspace.get(i).doc.dirty; }
+  anyDirty() { return this.workspace.anyDirty(); }
+
+  bufGo(i) {
+    if (!this.workspace.switchTo(i)) return;
+    S.mode = 'NORMAL'; S.op = null; S.count = ''; S.pend = '';
+    this.clamp();
+  }
+
+  resetBuf() { this.workspace.resetCurrent(); }
+  newBuf() { this.workspace.add(); S.mode = 'NORMAL'; }
+
+  openFile(f) {
+    const i = this.workspace.list().findIndex((entry) => sameFile(entry.doc.file, f));
+    if (i >= 0) { this.bufGo(i); return; }
+    if (!S.file && !S.dirty && S.lines.length === 1 && S.lines[0] === '') { this.load(f); return; }
+    this.newBuf(); this.load(f);
+  }
+
+  bufDelete(force) {
+    if (S.dirty && !force) { S.msg = 'No write since last change (add ! to override)'; return; }
+    if (this.workspace.size() === 1) { this.resetBuf(); return; }
+    this.workspace.removeCurrent();
+    S.mode = 'NORMAL'; this.clamp();
+  }
+
+  saveAll() {
+    let n = 0;
+    const entries = this.workspace.list();
+    for (let i = 0; i < entries.length; i++) {
+      const { doc } = entries[i];
+      if (!doc.dirty) continue;
+      if (!doc.file) { S.msg = `Buffer ${i + 1} has no file name`; return false; }
+      try { fs.writeFileSync(doc.file, doc.lines.join('\n') + '\n'); doc.dirty = false; n++; }
+      catch (e) { S.msg = 'Write failed: ' + e.message; return false; }
+    }
+    S.dirty = this.workspace.current().doc.dirty;
+    S.msg = `${n} buffer(s) written`;
+    return true;
+  }
+
+  clamp() {
+    S.cy = Math.max(0, Math.min(S.lines.length - 1, S.cy));
+    const max = S.mode === 'INSERT' ? this.cur().length : Math.max(0, this.cur().length - 1);
+    S.cx = Math.max(0, Math.min(max, S.cx));
+  }
+
+  snap() {
+    S.undo.push({ l: S.lines.slice(), cy: S.cy, cx: S.cx });
+    if (S.undo.length > 300) S.undo.shift();
+    S.redo = [];
+    S.dirty = true;
+  }
+
+  restore(st) { S.lines = st.l; S.cy = st.cy; S.cx = st.cx; this.clamp(); S.want = S.cx; }
+
+  undo(n) {
+    for (let i = 0; i < n; i++) {
+      const st = S.undo.pop();
+      if (!st) { S.msg = 'Already at oldest change'; return; }
+      S.redo.push({ l: S.lines.slice(), cy: S.cy, cx: S.cx });
+      this.restore(st); S.dirty = true;
+    }
+  }
+
+  redo(n) {
+    for (let i = 0; i < n; i++) {
+      const st = S.redo.pop();
+      if (!st) { S.msg = 'Already at newest change'; return; }
+      S.undo.push({ l: S.lines.slice(), cy: S.cy, cx: S.cx });
+      this.restore(st); S.dirty = true;
+    }
+  }
+
+  enterInsert() { S.mode = 'INSERT'; }
+
+  load(f) {
+    S.file = f;
+    try {
+      const t = fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n').replace(/\t/g, '  ');
+      S.lines = t.split('\n');
+      if (S.lines.length > 1 && S.lines[S.lines.length - 1] === '') S.lines.pop();
+      S.msg = `"${f}" ${S.lines.length}L`;
+    } catch {
+      S.lines = ['']; S.msg = `"${f}" [New]`;
+    }
+    S.cy = S.cx = S.want = S.top = S.left = 0;
+    S.dirty = false; S.undo = []; S.redo = [];
+  }
+
+  save(f) {
+    if (!f) { S.msg = 'No file name'; return false; }
+    try {
+      fs.writeFileSync(f, S.lines.join('\n') + '\n');
+      S.file = f; S.dirty = false;
+      S.msg = `"${f}" ${S.lines.length}L written`;
+      return true;
+    } catch (e) { S.msg = 'Write failed: ' + e.message; return false; }
+  }
+
+  motionCtx() { return { lines: S.lines, y: S.cy, x: S.cx, want: S.want, lastFind: S.lastFind }; }
+
+  move(k, n, raw) {
+    const m = Motions.resolve(k, n, raw, this.motionCtx());
+    if (!m) return false;
+    S.cy = m.y; S.cx = m.keep ? S.want : m.x;
+    this.clamp();
+    if (!m.keep) S.want = S.cx;
+    return true;
+  }
+
+  doOp(op, r) {
+    if (op.length === 2) { this.caseOp(op, r); return; }
+    S.reg = { text: Ranges.extract(S.lines, r), lw: !!r.lw };
+    if (op === 'y') {
+      S.cy = r.y1; if (!r.lw) S.cx = r.x1;
+      S.msg = S.reg.text.length > 2 ? `${S.reg.text.length} lines yanked` : '';
+      this.clamp(); return;
+    }
+    this.snap();
+    const L = S.lines;
+    if (r.lw) {
+      if (op === 'c') {
+        L.splice(r.y1, r.y2 - r.y1 + 1, '');
+        S.cy = r.y1; S.cx = 0;
+      } else {
+        L.splice(r.y1, r.y2 - r.y1 + 1);
+        if (!L.length) L.push('');
+        S.cy = Math.min(r.y1, L.length - 1); S.cx = this.firstNB();
+      }
+    } else {
+      const tail = L[r.y2].slice(r.x2);
+      L.splice(r.y1, r.y2 - r.y1 + 1, L[r.y1].slice(0, r.x1) + tail);
+      S.cy = r.y1; S.cx = r.x1;
+    }
+    if (op === 'c') this.enterInsert();
+    this.clamp(); S.want = S.cx;
+  }
+
+  paste(after) {
+    const r = S.reg;
+    if (!r.text.length) return;
+    this.snap();
+    const L = S.lines;
+    if (r.lw) {
+      const at = after ? S.cy + 1 : S.cy;
+      L.splice(at, 0, ...r.text);
+      S.cy = at; S.cx = this.firstNB();
+    } else {
+      const l = L[S.cy];
+      const at = after && l.length ? S.cx + 1 : S.cx;
+      const head = l.slice(0, at), tail = l.slice(at);
+      if (r.text.length === 1) {
+        L[S.cy] = head + r.text[0] + tail;
+        S.cx = at + r.text[0].length - 1;
+      } else {
+        const t = r.text;
+        L.splice(S.cy, 1, head + t[0], ...t.slice(1, -1), t[t.length - 1] + tail);
+        S.cy++; S.cx = 0;
+      }
+    }
+    this.clamp(); S.want = S.cx;
+  }
+
+  caseOp(op, r) {
+    this.snap();
+    const flip = (c) => (c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase());
+    const rot = (c) => { const b = c <= 'Z' ? 65 : 97; return String.fromCharCode(((c.charCodeAt(0) - b + 13) % 26) + b); };
+    const f = op === 'gu' ? (t) => t.toLowerCase()
+      : op === 'gU' ? (t) => t.toUpperCase()
+        : op === 'g~' ? (t) => [...t].map(flip).join('')
+          : (t) => t.replace(/[A-Za-z]/g, rot);
+    const L = S.lines;
+    for (let y = r.y1; y <= r.y2; y++) {
+      const a = r.lw || y > r.y1 ? 0 : r.x1, b = r.lw || y < r.y2 ? L[y].length : r.x2;
+      L[y] = L[y].slice(0, a) + f(L[y].slice(a, b)) + L[y].slice(b);
+    }
+    S.cy = r.y1;
+    if (!r.lw) S.cx = r.x1;
+    this.clamp(); S.want = S.cx;
+  }
+
+  searchWord(dir, whole) {
+    const l = S.lines[S.cy], re = /\w+/g;
+    let m, w = null;
+    while ((m = re.exec(l))) if (m.index + m[0].length > S.cx) { w = m; break; }
+    if (!w) { S.msg = 'No word under cursor'; return; }
+    S.search = w[0]; S.sw = whole;
+    S.cx = w.index;
+    this.findNext(dir);
+  }
+
+  findNext(dir) {
+    const p = S.search;
+    if (!p) return;
+    const L = S.lines, total = L.length;
+    for (let i = 0; i <= total; i++) {
+      const y = (((S.cy + dir * i) % total) + total) % total;
+      const l = L[y];
+      let x;
+      if (dir > 0) x = Search.occurrence(l, p, i === 0 ? S.cx + 1 : 0, 1, S.sw);
+      else x = i === 0 ? Search.occurrence(l, p, S.cx - 1, -1, S.sw) : Search.occurrence(l, p, l.length, -1, S.sw);
+      if (x >= 0) { S.cy = y; S.cx = x; S.want = x; return; }
+    }
+    S.msg = 'Pattern not found: ' + p;
+  }
+
+  showErr(err) {
+    T.open = true;
+    for (const l of err.split(/\r?\n/)) T.lines.push(l);
+    S.msg = err.split(/\r?\n/)[0].slice(0, 200);
+  }
+
+  filterRange(y1, y2, cmd) {
+    if (!cmd) { S.msg = 'Usage: :[range]!command   (the lines arrive on stdin, or in $input for PowerShell)'; return; }
+    S.msg = 'running...'; this.invalidate();
+    const res = this.paneShell().filterSync(cmd, S.lines.slice(y1, y2 + 1).join('\n') + '\n');
+    if (res.err) { this.showErr(res.err); return; }
+    this.snap();
+    S.lines = S.lines.slice(0, y1).concat(res.lines, S.lines.slice(y2 + 1));
+    if (!S.lines.length) S.lines = [''];
+    S.cy = Math.min(y1, S.lines.length - 1); S.cx = 0; S.want = 0; this.clamp();
+    S.msg = `${y2 - y1 + 1} line(s) filtered, ${res.lines.length} line(s) returned`;
+  }
+
+  sendRange(y1, y2, cmd) {
+    if (!cmd) { S.msg = 'Usage: :[range]w !command'; return; }
+    S.msg = 'running...'; this.invalidate();
+    const res = this.paneShell().filterSync(cmd, S.lines.slice(y1, y2 + 1).join('\n') + '\n');
+    if (res.err) { this.showErr(res.err); return; }
+    T.open = true; T.partial = false;
+    T.lines.push(`${this.shortCwd()}$ w !${cmd}`);
+    for (const l of res.lines) T.lines.push(l);
+    S.msg = `${res.lines.length} line(s) of output in the pane`;
+  }
+
+  insertBelow(y, lines) {
+    if (!lines.length) { S.msg = 'Nothing to insert'; return; }
+    this.snap();
+    S.lines = S.lines.slice(0, y + 1).concat(lines, S.lines.slice(y + 1));
+    S.cy = y + 1; S.cx = this.firstNB(); this.clamp(); S.want = S.cx;
+    S.msg = `${lines.length} line(s) inserted`;
+  }
+
+  readCmd(y, cmd) {
+    if (!cmd) { S.msg = 'Usage: :r !command'; return; }
+    S.msg = 'running...'; this.invalidate();
+    const res = this.paneShell().filterSync(cmd, '');
+    if (res.err) { this.showErr(res.err); return; }
+    this.insertBelow(y, res.lines);
+  }
+
+  readFile(y, f) {
+    if (!f) { S.msg = 'Usage: :r file'; return; }
+    try { this.insertBelow(y, fs.readFileSync(f, 'utf8').replace(/\r\n/g, '\n').replace(/\t/g, '  ').replace(/\n$/, '').split('\n')); }
+    catch (e) { S.msg = 'Cannot read ' + f; }
+  }
+
+  isShell() {
+    const f = S.file || '';
+    if (/\.(sh|bash|zsh|ksh|bats)$/i.test(f) || /(^|[\\/])(\.bashrc|\.bash_profile|\.bash_aliases|\.profile|\.zshrc|PKGBUILD)$/.test(f)) return true;
+    return /^#!.*\b(ba|z|k|da|a)?sh\b/.test(S.lines[0] || '');
+  }
+
+  fileKind() {
+    const f = S.file || '';
+    if (/\.(ps1|psm1|psd1)$/i.test(f) || /^#!.*\bpwsh\b/.test(S.lines[0] || '')) return 'pwsh';
+    return this.isShell() ? 'bash' : '';
+  }
+
+  paneShell() {
+    if (!T.shell) {
+      const order = IS_WIN ? [T.pwshBackend, T.bashBackend] : [T.bashBackend, T.pwshBackend];
+      T.setShell((order.find((backend) => backend.available()) || order[0]).name);
+    }
+    return T.backend;
+  }
+
+  menv() {
+    return { ...process.env, MINIVIM_FILE: S.file ? path.resolve(S.file) : '', MINIVIM_LINE: String(S.cy + 1), MINIVIM_COL: String(S.cx + 1) };
+  }
+
+  runFile(args, mode) {
+    if (!S.file) { S.msg = 'No file name (use :w name.ps1 or name.sh first)'; return; }
+    if (T.busy) { S.msg = 'A process is still running (focus the pane, Ctrl-C)'; return; }
+    const kind = this.fileKind();
+    const backend = kind ? T.backendFor(kind) : this.paneShell();
+    if (!backend.available()) { S.msg = (backend.name === 'bash' ? 'bash' : 'PowerShell (pwsh or powershell)') + ' not found on PATH'; return; }
+    if (S.dirty && !this.save(S.file)) return;
+    const spec = {
+      abs: path.resolve(S.file), args, shebangLine: S.lines[0] || '', env: this.menv(), cwd: T.cwd, mode,
+    };
+    T.open = true; T.partial = false;
+    T.lines.push(`${this.shortCwd()}$ ${backend.scriptLabel(mode)} ${S.file}${args && mode !== 'check' ? ' ' + args : ''}`);
+    T.runStart = T.lines.length;
+    T.errors.clear();
+    const started = backend.runScript(T, spec, mode);
+    if (backend.name === 'bash' && mode === 'env' && started) S.msg = 'DRY_RUN=1 is set - the script must honor it, otherwise it runs for real';
+    if (mode === 'confirm') T.focus = true;   // answers to the prompts are typed in the pane
+  }
+
+  dryRun(arg) {
+    const backend = T.backendFor(this.fileKind() || this.paneShell().name);
+    const run = backend.dryRun(arg);
+    this.runFile(run.args, run.mode);
+  }
+
+  errJump(d) {
+    const e = T.errors.next(d);
+    if (!e) { S.msg = 'No error locations'; return; }
+    if (!sameFile(e.file, S.file)) {
+      if (!fs.existsSync(e.file)) { S.msg = 'Cannot open ' + e.file; return; }
+      this.openFile(e.file);
+    }
+    S.cy = Math.min(e.y, S.lines.length - 1); S.cx = e.x;
+    this.clamp(); S.want = S.cx;
+    S.msg = `error ${T.errors.index + 1}/${T.errors.errs.length}`;
+  }
+
+  main() {
+    if (!inp.isTTY) { console.error('minivim needs an interactive terminal'); process.exit(1); }
+    const args = process.argv.slice(2);
+    const sh = args.find((a) => /^--shell=(bash|pwsh)$/.test(a));
+    if (sh) T.setShell(sh.slice(8));
+    const files = args.filter((a) => !a.startsWith('--'));
+    if (files.length) { this.load(files[0]); if (!T.shell) T.setShell(this.fileKind()); for (const f of files.slice(1)) this.openFile(f); this.bufGo(0); }
+    this.startupHint.start();
+    out.write('\x1b[?1049h');
+    inp.setRawMode(true);
+    if (!inp.isRaw) { cleanup(); console.error('minivim could not switch the terminal to raw mode (Ctrl-Q needs it)'); process.exit(1); }
+    inp.setEncoding('utf8');
+    inp.resume();
+    inp.on('data', (d) => {
+      for (const k of KeyParser.parse(d)) {
+        try { this.dispatch(k); } catch (e) { S.msg = 'Error: ' + e.message; }
+        this.invalidate();
+      }
+    });
+    out.on('resize', () => this.invalidate());
+    process.on('exit', cleanup);
+    process.on('uncaughtException', (e) => { cleanup(); console.error(e); process.exit(1); });
+    this.invalidate();
+  }
+
+  handleKey(k) {
+    if (!(k === 'C-q' && !(T.focus && T.open))) this.quitGuard.disarm();
+    if (S.mode !== 'COMMAND' && S.mode !== 'SEARCH') S.msg = '';
+    if (k === 'F2') { this.hud.toggle(); return; }
+    if (S.hud && !(T.focus && T.open)) this.hud.record(k);   // pane keystrokes are never recorded
+    if (k === 'F5' || k === 'F6') { if (S.mode === 'INSERT') { S.mode = 'NORMAL'; this.clamp(); } if (k === 'F6') this.dryRun(''); else this.runFile(''); return; }
+    if (k === 'C-w') { if (T.open) T.focus = !T.focus; else S.msg = 'No terminal open (:term)'; return; }
+    if (T.focus && T.open) return T.handleKey(k);
+    if (k === 'C-q') { this.quitGuard.ctrlQ(); return; }
+    if (k === 'C-s') { this.save(S.file); return; }
+    const mode = S.mode;
+    const result = this.modes.get(mode).handle(this, k);
+    if (mode === 'VISUAL' && S.mode === 'VISUAL') S.lastVis = { a: { ...S.anchor }, c: { y: S.cy, x: S.cx }, vl: S.vline };   // for gv
+    return result;
+  }
+
+  dispatch(k) {
+    this.handleKey(k);
+    this.invalidate();
+  }
+
+  invalidate() {
+    if (this.pendingRender) return;
+    this.pendingRender = true;
+    setImmediate(() => {
+      this.pendingRender = false;
+      this.renderer.draw(this);
+    });
+  }
+}
+
+editor = new Editor(S, new Workspace(), out);
+T = editor.pane;
+
 function cleanup() {
-  if (cleaned) return;
-  cleaned = true;
+  if (editor.cleaned) return;
+  editor.cleaned = true;
   try { if (T.proc) T.interrupt(); } catch {}
-  T.bashBackend.dispose();
+  T.dispose();
   try { out.write('\x1b[0m\x1b[?25h\x1b[?1049l'); } catch {}
   try { inp.setRawMode(false); } catch {}
 }
 
 function start() {
-  if (!inp.isTTY) { console.error('minivim needs an interactive terminal'); process.exit(1); }
-  const args = process.argv.slice(2);
-  const sh = args.find((a) => /^--shell=(bash|pwsh)$/.test(a));
-  if (sh) T.setShell(sh.slice(8));
-  const files = args.filter((a) => !a.startsWith('--'));
-  if (files.length) { load(files[0]); if (!T.shell) T.setShell(fileKind()); for (const f of files.slice(1)) openFile(f); bufGo(0); }
-  S.hint = 'Ctrl-Q to quit';
-  const hintTimer = setTimeout(() => { S.hint = ''; render(); }, 5000);   // single one-shot timer
-  if (hintTimer.unref) hintTimer.unref();
-  out.write('\x1b[?1049h');
-  inp.setRawMode(true);
-  if (!inp.isRaw) { cleanup(); console.error('minivim could not switch the terminal to raw mode (Ctrl-Q needs it)'); process.exit(1); }
-  inp.setEncoding('utf8');
-  inp.resume();
-  inp.on('data', (d) => {
-    for (const k of KeyParser.parse(d)) {
-      try { onKey(k); } catch (e) { S.msg = 'Error: ' + e.message; }
-    }
-    render();
-  });
-  out.on('resize', render);
-  process.on('exit', cleanup);
-  process.on('uncaughtException', (e) => { cleanup(); console.error(e); process.exit(1); });
-  render();
+  return editor.main();
 }
 
 start();
