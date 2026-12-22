@@ -17,16 +17,12 @@ const S = {
   count: '', op: null, opn: 1, pend: '',
   reg: { text: [], lw: false },
   anchor: null, vline: false, search: '',
-  errs: [], errI: -1, syn: null, // syn: null = auto by extension
+  syn: null, // syn: null = auto by extension
   lastFind: null, lastIns: null, lastVis: null, sw: false,   // f/t repeat, gi position, gv selection, whole-word search
   hint: '', hud: false, keys: [], hudMax: 8, // keystroke heads-up display: on/off, recent keys, max shown
 };
 
-const T = {
-  open: false, focus: false, h: 10, lines: [], partial: false,
-  input: '', cur: 0, cwd: process.cwd(), proc: null, hist: [], hi: 0,
-  runStart: null, shell: '',   // shell: 'pwsh' | 'bash' | '' (chosen on first use)
-};
+let T;
 
 // ---------------------------------------------------------------- helpers
 const cur = () => S.lines[S.cy];
@@ -307,33 +303,6 @@ function parseRange(c) {
   return { has: true, y1: Math.min(a, b), y2: Math.max(a, b), rest: c.slice(m[0].length) };
 }
 
-// PowerShell: the range is piped into the command unless it mentions $input itself. bash: stdin is the range.
-const wrapIn = (cmd) => (paneShell() === 'bash' || /\$input\b/i.test(cmd) ? cmd : '$input | ' + cmd);
-
-function runSync(cmd, input) {
-  const opts = { input, cwd: T.cwd, env: menv(), encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 };
-  if (paneShell() === 'bash') {
-    if (!bashExe()) return { error: new Error('bash not found on PATH') };
-    return spawnSync('bash', ['-c', cmd], opts);
-  }
-  const ps = psExe();
-  if (!ps) return spawnSync(cmd, { ...opts, shell: true });
-  const enc = IS_WIN
-    ? 'try{[Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{};' : '';
-  return spawnSync(ps, ['-NoLogo', '-NoProfile', ...EP, '-Command', enc + cmd], opts);
-}
-
-// Success needs exit code 0. PowerShell also requires an empty stderr; bash shows stderr in the pane as a warning.
-function syncResult(r) {
-  if (r.error) return { err: r.error.code === 'ETIMEDOUT' ? 'Timed out after 30 s' : r.error.message };
-  const e = (r.stderr || '').trim();
-  if (r.status !== 0 || (e && paneShell() !== 'bash')) return { err: e || `exit ${r.status}` };
-  if (e) { T.open = true; for (const l of e.split(/\r?\n/)) T.lines.push(l); }
-  let t = (r.stdout || '').replace(/\r\n/g, '\n').replace(/\t/g, '  ');
-  if (t.endsWith('\n')) t = t.slice(0, -1);
-  return { lines: t === '' && !(r.stdout || '').length ? [] : t.split('\n') };
-}
-
 function showErr(err) {
   T.open = true;
   for (const l of err.split(/\r?\n/)) T.lines.push(l);
@@ -343,7 +312,7 @@ function showErr(err) {
 function filterRange(y1, y2, cmd) {
   if (!cmd) { S.msg = 'Usage: :[range]!command   (the lines arrive on stdin, or in $input for PowerShell)'; return; }
   S.msg = 'running...'; render();
-  const res = syncResult(runSync(wrapIn(cmd), S.lines.slice(y1, y2 + 1).join('\n') + '\n'));
+  const res = paneShell().filterSync(cmd, S.lines.slice(y1, y2 + 1).join('\n') + '\n');
   if (res.err) { showErr(res.err); return; }
   snap();
   S.lines = S.lines.slice(0, y1).concat(res.lines, S.lines.slice(y2 + 1));
@@ -356,7 +325,7 @@ function filterRange(y1, y2, cmd) {
 function sendRange(y1, y2, cmd) {
   if (!cmd) { S.msg = 'Usage: :[range]w !command'; return; }
   S.msg = 'running...'; render();
-  const res = syncResult(runSync(wrapIn(cmd), S.lines.slice(y1, y2 + 1).join('\n') + '\n'));
+  const res = paneShell().filterSync(cmd, S.lines.slice(y1, y2 + 1).join('\n') + '\n');
   if (res.err) { showErr(res.err); return; }
   T.open = true; T.partial = false;
   T.lines.push(`${shortCwd()}$ w !${cmd}`);
@@ -376,7 +345,7 @@ function insertBelow(y, lines) {
 function readCmd(y, cmd) {
   if (!cmd) { S.msg = 'Usage: :r !command'; return; }
   S.msg = 'running...'; render();
-  const res = syncResult(runSync(cmd, ''));
+  const res = paneShell().filterSync(cmd, '');
   if (res.err) { showErr(res.err); return; }
   insertBelow(y, res.lines);
 }
@@ -772,54 +741,8 @@ function findNext(dir) {
   S.msg = 'Pattern not found: ' + p;
 }
 
-// ---------------------------------------------------------------- terminal pane
-function feed(d) {
-  const s = d.toString().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '').replace(/\t/g, '    ');
-  const endsNL = s.endsWith('\n');
-  const parts = s.split('\n');
-  if (endsNL) parts.pop();
-  parts.forEach((p, i) => {
-    if (i === 0 && T.partial) T.lines[T.lines.length - 1] += p;
-    else T.lines.push(p);
-  });
-  if (parts.length) T.partial = !endsNL;
-  if (T.lines.length > 2000) T.lines.splice(0, T.lines.length - 2000);
-  render();
-}
-
 // ---------------------------------------------------------------- shells (PowerShell and bash)
 const IS_WIN = process.platform === 'win32';
-const EP = IS_WIN ? ['-ExecutionPolicy', 'Bypass'] : [];
-let PS = null, BASH = null;
-
-// PowerShell: pwsh (7+) preferred, then Windows PowerShell; '' when none is found.
-function psExe() {
-  if (PS !== null) return PS;
-  PS = '';
-  for (const e of ['pwsh', 'powershell']) {
-    try {
-      const r = spawnSync(e, ['-NoLogo', '-NoProfile', '-Command', '1'], { stdio: 'ignore', timeout: 10000 });
-      if (r.status === 0) { PS = e; break; }
-    } catch {}
-  }
-  return PS;
-}
-
-function bashExe() {
-  if (BASH !== null) return BASH;
-  BASH = '';
-  try { if (spawnSync('bash', ['-c', 'exit 0'], { stdio: 'ignore', timeout: 10000 }).status === 0) BASH = 'bash'; } catch {}
-  return BASH;
-}
-
-// The shell behind the pane and the filters: --shell=, :shell, the first file given, else the platform default.
-function paneShell() {
-  if (!T.shell) {
-    const order = IS_WIN ? ['pwsh', 'bash'] : ['bash', 'pwsh'];
-    T.shell = order.find((k) => (k === 'bash' ? bashExe() : psExe())) || order[0];
-  }
-  return T.shell;
-}
 
 // The shell that runs the buffer: by extension or shebang, '' when the file gives no hint.
 function fileKind() {
@@ -828,209 +751,387 @@ function fileKind() {
   return isShell() ? 'bash' : '';
 }
 
-// ---------------------------------------------------------------- bash session
-// One long-lived bash serves the pane, so cd, export, variables and functions persist between
-// commands. Each command is wrapped in { ...; } followed by a marker line that carries the exit
-// code and the working directory, which is how the end of a command is detected.
-const SH = { p: null, busy: false, buf: '', done: null };
-const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+class ErrorList {
+  constructor() { this.errs = []; this.index = -1; }
 
-function shEnsure() {
-  if (SH.p) return;
-  const p = spawn(bashExe(), ['--norc', '--noprofile'], { cwd: T.cwd, env: menv() });
-  SH.p = p; SH.buf = '';
-  p.stdout.on('data', shOut);
-  p.stderr.on('data', shOut);
-  p.stdin.on('error', () => {});
-  p.on('error', (e) => { T.lines.push('error: ' + e.message); render(); });
-  p.on('close', () => {
-    if (SH.p !== p) return;
-    SH.p = null;
-    if (SH.busy) {
-      SH.busy = false; SH.done = null; T.proc = null; T.partial = false;
-      T.lines.push('[shell ended - a new one starts with the next command]');
+  clear() { this.errs = []; this.index = -1; }
+
+  scan(lines, cwd) {
+    this.errs = [];
+    const seen = new Set();
+    for (const l of lines) {
+      let m = /^(.+?): line (\d+):/.exec(l), col = 0;
+      if (!m) { m = /^(.+?):(\d+):(\d+): (?:error|warning|note)/.exec(l); if (m) col = +m[3] - 1; }
+      if (!m) { m = /At (.+?):(\d+) char:(\d+)/.exec(l); if (m) col = +m[3] - 1; }
+      if (!m) continue;
+      const file = path.resolve(cwd, m[1]);
+      const key = file + ':' + m[2];
+      if (seen.has(key) || !fs.existsSync(file)) continue;
+      seen.add(key);
+      this.errs.push({ file, y: +m[2] - 1, x: Math.max(0, col) });
     }
-    render();
-  });
-  // stderr joins stdout so output stays in order; a trap keeps Ctrl-C from ending the session.
-  p.stdin.write('exec 2>&1; trap : INT\n');
-}
+    this.index = -1;
+    return this.errs;
+  }
 
-function shOut(d) {
-  SH.buf += d.toString();
-  for (;;) {
-    const i = SH.buf.indexOf('\x01');
-    if (i < 0) { if (SH.buf) feed(SH.buf); SH.buf = ''; return; }
-    if (i > 0) { feed(SH.buf.slice(0, i)); SH.buf = SH.buf.slice(i); }
-    const m = /^\x01MV(\d+):([^\n]*)\n/.exec(SH.buf);
-    if (!m) { if (SH.buf.length > 4096) { feed(SH.buf); SH.buf = ''; } return; }
-    SH.buf = SH.buf.slice(m[0].length);
-    shDone(parseInt(m[1], 10), m[2]);
+  next(dir) {
+    if (!this.errs.length) return null;
+    this.index = (this.index + dir + this.errs.length) % this.errs.length;
+    return this.errs[this.index];
   }
 }
 
-function shDone(code, cwd) {
-  SH.busy = false; T.proc = null; T.partial = false;
-  if (cwd) T.cwd = cwd;
-  if (code) T.lines.push(`[exit ${code}]`);
-  const done = SH.done; SH.done = null;
-  if (done) done(code);
-  scanErrors();
-  render();
-}
+class Pane {
+  constructor(notify, getEnv, onErrorScan, onMessage) {
+    this.open = false; this.focus = false; this.h = 10; this.lines = []; this.partial = false;
+    this.input = ''; this.cur = 0; this.cwd = process.cwd(); this.proc = null; this.hist = []; this.hi = 0;
+    this.runStart = null; this.shell = '';
+    this.notify = notify; this.getEnv = getEnv; this.onErrorScan = onErrorScan; this.onMessage = onMessage;
+    this.errors = new ErrorList();
+    this.pwshBackend = new PwshBackend(this); this.bashBackend = new BashBackend(this);
+    this.runningBackend = null;
+  }
 
-function shSend(cmd, onDone) {
-  if (!bashExe()) { S.msg = 'bash not found on PATH'; return false; }
-  if (T.proc) { S.msg = 'A command is still running (focus the pane, Ctrl-C)'; return false; }
-  shEnsure();
-  SH.busy = true; SH.done = onDone || null; T.proc = SH.p; T.partial = false;
-  const file = S.file ? path.resolve(S.file).replace(/\\/g, '/') : '';
-  const pre = `export MINIVIM_FILE=${shq(file)} MINIVIM_LINE=${S.cy + 1} MINIVIM_COL=${S.cx + 1}; `;
-  SH.p.stdin.write(`{ ${pre}${cmd}\n}; printf '\\001MV%d:%s\\n' "$?" "$(pwd -W 2>/dev/null || pwd)"\n`);
-  return true;
-}
+  get busy() { return !!this.proc; }
+  get backend() { return this.shell === 'bash' ? this.bashBackend : this.pwshBackend; }
+  setShell(name) { this.shell = name; }
+  backendFor(name) { return name === 'bash' ? this.bashBackend : this.pwshBackend; }
 
-// ---------------------------------------------------------------- pane process control
-function attach(p, onDone) {
-  T.proc = p;
-  p.stdout.on('data', feed);
-  p.stderr.on('data', feed);
-  p.on('error', (e) => { T.lines.push('error: ' + e.message); T.proc = null; render(); });
-  p.on('close', (code) => {
-    if (code) T.lines.push(`[exit ${code}]`);
-    T.partial = false; T.proc = null;
+  feed(text) {
+    const s = text.toString().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '').replace(/\t/g, '    ');
+    const endsNL = s.endsWith('\n');
+    const parts = s.split('\n');
+    if (endsNL) parts.pop();
+    parts.forEach((p, i) => {
+      if (i === 0 && this.partial) this.lines[this.lines.length - 1] += p;
+      else this.lines.push(p);
+    });
+    if (parts.length) this.partial = !endsNL;
+    if (this.lines.length > 2000) this.lines.splice(0, this.lines.length - 2000);
+    this.notify();
+  }
+
+  handleKey(k) {
+    switch (k) {
+      case 'ESC': this.focus = false; return;
+      case 'ENTER': {
+        const c = this.input; this.input = ''; this.cur = 0;
+        if (this.proc) { this.lines.push('> ' + c); try { this.proc.stdin.write(c + '\n'); } catch {} return; }
+        if (c.trim()) this.hist.push(c);
+        this.hi = this.hist.length;
+        this.run(c); return;
+      }
+      case 'BS': if (this.cur > 0) { this.input = this.input.slice(0, this.cur - 1) + this.input.slice(this.cur); this.cur--; } return;
+      case 'DEL': this.input = this.input.slice(0, this.cur) + this.input.slice(this.cur + 1); return;
+      case 'LEFT': this.cur = Math.max(0, this.cur - 1); return;
+      case 'RIGHT': this.cur = Math.min(this.input.length, this.cur + 1); return;
+      case 'HOME': case 'C-a': this.cur = 0; return;
+      case 'END': case 'C-e': this.cur = this.input.length; return;
+      case 'UP': if (this.hi > 0) { this.hi--; this.input = this.hist[this.hi]; this.cur = this.input.length; } return;
+      case 'DOWN':
+        if (this.hi < this.hist.length - 1) { this.hi++; this.input = this.hist[this.hi]; }
+        else { this.hi = this.hist.length; this.input = ''; }
+        this.cur = this.input.length; return;
+      case 'C-c': if (this.proc) this.interrupt(); else { this.input = ''; this.cur = 0; } return;
+      case 'C-l': this.clear(); return;
+      case 'C-u': this.input = this.input.slice(this.cur); this.cur = 0; return;
+      case 'TAB': this.input = this.input.slice(0, this.cur) + '  ' + this.input.slice(this.cur); this.cur += 2; return;
+      default:
+        if (k.length >= 1 && !/^[A-Z]{2,}$/.test(k) && !k.startsWith('C-')) {
+          this.input = this.input.slice(0, this.cur) + k + this.input.slice(this.cur); this.cur += k.length;
+        }
+    }
+  }
+
+  run(cmd) {
+    this.partial = false;
+    this.lines.push(`${path.basename(this.cwd) || this.cwd}$ ${cmd}`);
+    if (!cmd.trim()) return;
+    if (cmd.trim() === 'clear' || cmd.trim() === 'cls') { this.clear(); return; }
+    this.runStart = null;
+    this.backend.exec(this, cmd);
+  }
+
+  clear() { this.lines = []; }
+
+  complete(code, onDone, cwd) {
+    if (cwd) this.cwd = cwd;
+    if (code) this.lines.push(`[exit ${code}]`);
+    this.partial = false; this.proc = null; this.runningBackend = null;
     if (onDone) onDone(code);
-    scanErrors();
-    render();
-  });
-}
-
-// Ctrl-C. bash: interrupt the running command and keep the session (without pkill the session is replaced).
-function killProc() {
-  if (SH.busy && SH.p) {
-    const r = spawnSync('pkill', ['-INT', '-P', String(SH.p.pid)], { stdio: 'ignore' });
-    if (r.error || r.status !== 0) { try { SH.p.kill('SIGKILL'); } catch {} }
-    return;
+    if (this.runStart !== null) {
+      const found = this.errors.scan(this.lines.slice(this.runStart), this.cwd);
+      this.runStart = null;
+      this.onErrorScan(found);
+    }
+    this.notify();
   }
-  const p = T.proc;
-  if (!p) return;
-  if (IS_WIN) spawn('taskkill', ['/pid', String(p.pid), '/T', '/F']);
-  else p.kill('SIGINT');
+
+  interrupt() { (this.runningBackend || this.backend).interrupt(); }
 }
 
-// Typed in the pane (or :!cmd).
-function termRun(cmd) {
-  T.partial = false;
-  T.lines.push(`${shortCwd()}$ ${cmd}`);
-  if (!cmd.trim()) return;
-  if (cmd.trim() === 'clear' || cmd.trim() === 'cls') { T.lines = []; return; }
-  T.runStart = null;
-  if (paneShell() === 'bash') { shSend(cmd); return; }
-  const m = cmd.trim().match(/^(?:cd|sl|set-location)(?:\s+(.*))?$/i);
-  if (m) {
-    const d = path.resolve(T.cwd, (m[1] || os.homedir()).replace(/^["']|["']$/g, ''));
-    try { if (fs.statSync(d).isDirectory()) T.cwd = d; else T.lines.push('cd: not a directory'); }
-    catch { T.lines.push('cd: no such directory'); }
-    return;
+class PwshBackend {
+  constructor(pane) { this.pane = pane; this.name = 'pwsh'; this.strictStderr = true; this.exe = null; }
+
+  executable() {
+    if (this.exe !== null) return this.exe;
+    this.exe = '';
+    for (const e of ['pwsh', 'powershell']) {
+      try {
+        const r = spawnSync(e, ['-NoLogo', '-NoProfile', '-Command', '1'], { stdio: 'ignore', timeout: 10000 });
+        if (r.status === 0) { this.exe = e; break; }
+      } catch {}
+    }
+    return this.exe;
   }
-  const ps = psExe();
-  const p = ps
-    ? spawn(ps, ['-NoLogo', '-NoProfile', ...EP, '-Command', cmd], { cwd: T.cwd, env: menv() })
-    : spawn(cmd, { shell: true, cwd: T.cwd, env: menv() });
-  attach(p);
-}
 
-function splitArgs(s) {
-  return (s || '').match(/"[^"]*"|\S+/g)?.map((a) => a.replace(/^"|"$/g, '')) || [];
-}
+  available() { return !!this.executable(); }
 
-// ---------------------------------------------------------------- running the buffer
-// Command prefix that runs the buffer in bash: bash by default, the shebang interpreter when it is not a shell.
-function interp(f) {
-  const m = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(S.lines[0] || '');
-  if (m) {
-    const isEnv = path.basename(m[1]) === 'env';
-    const name = path.basename(isEnv ? m[2] || '' : m[1]);
-    if (name && !/^(ba|z|k|da|a)?sh$/.test(name)) return isEnv ? `env ${shq(m[2])} ${f}` : `${shq(m[1])} ${f}`;
+  dryRun(arg) {
+    const m = /^-(whatif|confirm)(?:\s+(.*))?$/i.exec(arg);
+    return { args: m ? m[2] : arg, mode: m && m[1].toLowerCase() === 'confirm' ? 'confirm' : 'whatif' };
   }
-  return `bash ${f}`;
+
+  scriptLabel(mode) { return ({ whatif: 'dryrun -WhatIf', confirm: 'dryrun -Confirm' })[mode] || 'run'; }
+
+  exec(pane, cmd) {
+    const m = cmd.trim().match(/^(?:cd|sl|set-location)(?:\s+(.*))?$/i);
+    if (m) {
+      const d = path.resolve(pane.cwd, (m[1] || os.homedir()).replace(/^["']|["']$/g, ''));
+      try { if (fs.statSync(d).isDirectory()) pane.cwd = d; else pane.lines.push('cd: not a directory'); }
+      catch { pane.lines.push('cd: no such directory'); }
+      return;
+    }
+    const ps = this.executable();
+    const p = ps
+      ? spawn(ps, ['-NoLogo', '-NoProfile', ...PwshBackend.EP, '-Command', cmd], { cwd: pane.cwd, env: pane.getEnv() })
+      : spawn(cmd, { shell: true, cwd: pane.cwd, env: pane.getEnv() });
+    this.attach(pane, p);
+  }
+
+  runScript(pane, spec, mode, onDone) {
+    let argv;
+    if (mode) {
+      // The preference variable is inherited by the script and by every cmdlet it calls,
+      // so scripts do not need [CmdletBinding(SupportsShouldProcess)] for this to work.
+      const pre = mode === 'whatif' ? '$WhatIfPreference = $true; ' : "$ConfirmPreference = 'Low'; ";
+      argv = ['-NoLogo', '-NoProfile', ...PwshBackend.EP, '-Command', `${pre}& '${spec.abs.replace(/'/g, "''")}' ${spec.args || ''}`];
+    } else {
+      argv = ['-NoLogo', '-NoProfile', ...PwshBackend.EP, '-File', spec.abs, ...PwshBackend.splitArgs(spec.args)];
+    }
+    const done = mode === 'whatif' ? () => PwshBackend.whatIfSummary(pane) : onDone;
+    this.attach(pane, spawn(this.executable(), argv, { cwd: spec.cwd, env: spec.env }), done);
+    return true;
+  }
+
+  filterSync(cmd, input) {
+    const wrapped = /\$input\b/i.test(cmd) ? cmd : '$input | ' + cmd;
+    const opts = { input, cwd: this.pane.cwd, env: this.pane.getEnv(), encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 };
+    const ps = this.executable();
+    if (!ps) return this.result(spawnSync(wrapped, { ...opts, shell: true }));
+    const enc = IS_WIN
+      ? 'try{[Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)}catch{};' : '';
+    return this.result(spawnSync(ps, ['-NoLogo', '-NoProfile', ...PwshBackend.EP, '-Command', enc + wrapped], opts));
+  }
+
+  result(r) {
+    if (r.error) return { err: r.error.code === 'ETIMEDOUT' ? 'Timed out after 30 s' : r.error.message };
+    const e = (r.stderr || '').trim();
+    if (r.status !== 0 || (e && this.strictStderr)) return { err: e || `exit ${r.status}` };
+    if (e) { this.pane.open = true; for (const l of e.split(/\r?\n/)) this.pane.lines.push(l); }
+    let t = (r.stdout || '').replace(/\r\n/g, '\n').replace(/\t/g, '  ');
+    if (t.endsWith('\n')) t = t.slice(0, -1);
+    return { lines: t === '' && !(r.stdout || '').length ? [] : t.split('\n') };
+  }
+
+  interrupt() {
+    const p = this.pane.proc;
+    if (!p) return;
+    if (IS_WIN) spawn('taskkill', ['/pid', String(p.pid), '/T', '/F']);
+    else p.kill('SIGINT');
+  }
+
+  dispose() {}
+
+  attach(pane, p, onDone) {
+    pane.proc = p; pane.runningBackend = this;
+    p.stdout.on('data', (d) => pane.feed(d));
+    p.stderr.on('data', (d) => pane.feed(d));
+    p.on('error', (e) => { pane.lines.push('error: ' + e.message); pane.proc = null; pane.runningBackend = null; pane.notify(); });
+    p.on('close', (code) => pane.complete(code, onDone));
+  }
+
+  static splitArgs(s) { return (s || '').match(/"[^"]*"|\S+/g)?.map((a) => a.replace(/^"|"$/g, '')) || []; }
+
+  static whatIfSummary(pane) {
+    const n = pane.lines.slice(pane.runStart || 0).filter((l) => /^What if:/i.test(l)).length;
+    pane.lines.push(n
+      ? `[dry run finished: ${n} action(s) simulated, nothing was changed by those; native commands and .NET calls are not simulated]`
+      : '[dry run finished: no "What if:" lines seen - the script may not use cmdlets that support -WhatIf, so it may have no preview]');
+  }
+
+  static get EP() { return IS_WIN ? ['-ExecutionPolicy', 'Bypass'] : []; }
 }
 
-// Saves, then runs the buffer in the pane with the shell its type calls for.
-// mode - pwsh: undefined = run, 'whatif' = dry run, 'confirm' = prompt per action.
-//        bash: undefined = run, 'check' = bash -n + shellcheck (nothing executed), 'env' = run with DRY_RUN=1.
-function runFile(args, mode) {
-  if (!S.file) { S.msg = 'No file name (use :w name.ps1 or name.sh first)'; return; }
-  if (T.proc) { S.msg = 'A process is still running (focus the pane, Ctrl-C)'; return; }
-  const kind = fileKind() || paneShell();
-  if (kind === 'bash' ? !bashExe() : !psExe()) { S.msg = (kind === 'bash' ? 'bash' : 'PowerShell (pwsh or powershell)') + ' not found on PATH'; return; }
-  if (S.dirty && !save(S.file)) return;
-  const abs = path.resolve(S.file);
-  const tags = kind === 'bash' ? { check: 'dryrun', env: 'dryrun -env' } : { whatif: 'dryrun -WhatIf', confirm: 'dryrun -Confirm' };
-  T.open = true; T.partial = false;
-  T.lines.push(`${shortCwd()}$ ${tags[mode] || 'run'} ${S.file}${args && mode !== 'check' ? ' ' + args : ''}`);
-  T.runStart = T.lines.length;
-  S.errs = []; S.errI = -1;
+class BashBackend {
+  constructor(pane) {
+    this.pane = pane; this.name = 'bash'; this.strictStderr = false;
+    this.availableState = null; this.p = null; this.busy = false; this.buf = ''; this.done = null;
+  }
 
-  if (kind === 'bash') {
-    const f = shq(abs.replace(/\\/g, '/'));
+  available() {
+    if (this.availableState !== null) return this.availableState;
+    this.availableState = false;
+    try { if (spawnSync('bash', ['-c', 'exit 0'], { stdio: 'ignore', timeout: 10000 }).status === 0) this.availableState = true; } catch {}
+    return this.availableState;
+  }
+
+  exec(pane, cmd) { return this.send(cmd, null, pane.getEnv()); }
+
+  runScript(pane, spec, mode, onDone) {
+    const f = BashBackend.shq(spec.abs.replace(/\\/g, '/'));
     const cmd = mode === 'check'
       ? `bash -n ${f} && echo '[bash -n: syntax ok]'; if command -v shellcheck >/dev/null 2>&1; then shellcheck -f gcc ${f} && echo '[shellcheck: no findings]'; else echo '[shellcheck not installed - only the syntax was checked]'; fi`
-      : `${mode === 'env' ? 'DRY_RUN=1 ' : ''}${interp(f)} ${args || ''}`;
-    if (shSend(cmd) && mode === 'env') S.msg = 'DRY_RUN=1 is set - the script must honor it, otherwise it runs for real';
-    return;
+      : `${mode === 'env' ? 'DRY_RUN=1 ' : ''}${BashBackend.interp(f, spec.shebangLine)} ${spec.args || ''}`;
+    return this.send(cmd, onDone, spec.env);
   }
 
-  let argv;
-  if (mode) {
-    // The preference variable is inherited by the script and by every cmdlet it calls,
-    // so scripts do not need [CmdletBinding(SupportsShouldProcess)] for this to work.
-    const pre = mode === 'whatif' ? '$WhatIfPreference = $true; ' : "$ConfirmPreference = 'Low'; ";
-    argv = ['-NoLogo', '-NoProfile', ...EP, '-Command', `${pre}& '${abs.replace(/'/g, "''")}' ${args || ''}`];
-  } else {
-    argv = ['-NoLogo', '-NoProfile', ...EP, '-File', abs, ...splitArgs(args)];
+  filterSync(cmd, input) {
+    const opts = { input, cwd: this.pane.cwd, env: this.pane.getEnv(), encoding: 'utf8', timeout: 30000, maxBuffer: 64 * 1024 * 1024 };
+    if (!this.available()) return { err: 'bash not found on PATH' };
+    return this.result(spawnSync('bash', ['-c', cmd], opts));
   }
-  attach(spawn(psExe(), argv, { cwd: T.cwd, env: menv() }), mode === 'whatif' ? whatIfSummary : undefined);
+
+  result(r) {
+    if (r.error) return { err: r.error.code === 'ETIMEDOUT' ? 'Timed out after 30 s' : r.error.message };
+    const e = (r.stderr || '').trim();
+    if (r.status !== 0) return { err: e || `exit ${r.status}` };
+    if (e) { this.pane.open = true; for (const l of e.split(/\r?\n/)) this.pane.lines.push(l); }
+    let t = (r.stdout || '').replace(/\r\n/g, '\n').replace(/\t/g, '  ');
+    if (t.endsWith('\n')) t = t.slice(0, -1);
+    return { lines: t === '' && !(r.stdout || '').length ? [] : t.split('\n') };
+  }
+
+  interrupt() {
+    if (!this.busy || !this.p) return;
+    const r = spawnSync('pkill', ['-INT', '-P', String(this.p.pid)], { stdio: 'ignore' });
+    if (r.error || r.status !== 0) { try { this.p.kill('SIGKILL'); } catch {} }
+  }
+
+  dispose() { if (this.p) { try { this.p.kill('SIGKILL'); } catch {} } }
+
+  send(cmd, onDone, env) {
+    if (!this.available()) { this.pane.onMessage('bash not found on PATH'); return false; }
+    if (this.pane.proc) { this.pane.onMessage('A command is still running (focus the pane, Ctrl-C)'); return false; }
+    this.ensure(env);
+    this.busy = true; this.done = onDone || null;
+    this.pane.proc = this.p; this.pane.runningBackend = this; this.pane.partial = false;
+    const file = (env.MINIVIM_FILE || '').replace(/\\/g, '/');
+    const pre = `export MINIVIM_FILE=${BashBackend.shq(file)} MINIVIM_LINE=${env.MINIVIM_LINE} MINIVIM_COL=${env.MINIVIM_COL}; `;
+    this.p.stdin.write(`{ ${pre}${cmd}\n}; printf '\\001MV%d:%s\\n' "$?" "$(pwd -W 2>/dev/null || pwd)"\n`);
+    return true;
+  }
+
+  ensure(env) {
+    if (this.p) return;
+    const p = spawn('bash', ['--norc', '--noprofile'], { cwd: this.pane.cwd, env });
+    this.p = p; this.buf = '';
+    p.stdout.on('data', (d) => this.markerParser(d));
+    p.stderr.on('data', (d) => this.markerParser(d));
+    p.stdin.on('error', () => {});
+    p.on('error', (e) => { this.pane.lines.push('error: ' + e.message); this.pane.notify(); });
+    p.on('close', () => {
+      if (this.p !== p) return;
+      this.p = null;
+      if (this.busy) {
+        this.busy = false; this.done = null; this.pane.proc = null; this.pane.runningBackend = null; this.pane.partial = false;
+        this.pane.lines.push('[shell ended - a new one starts with the next command]');
+      }
+      this.pane.notify();
+    });
+    // stderr joins stdout so output stays in order; a trap keeps Ctrl-C from ending the session.
+    p.stdin.write('exec 2>&1; trap : INT\n');
+  }
+
+  markerParser(data) {
+    this.buf += data.toString();
+    for (;;) {
+      const i = this.buf.indexOf('\x01');
+      if (i < 0) { if (this.buf) this.pane.feed(this.buf); this.buf = ''; return; }
+      if (i > 0) { this.pane.feed(this.buf.slice(0, i)); this.buf = this.buf.slice(i); }
+      const m = /^\x01MV(\d+):([^\n]*)\n/.exec(this.buf);
+      if (!m) { if (this.buf.length > 4096) { this.pane.feed(this.buf); this.buf = ''; } return; }
+      this.buf = this.buf.slice(m[0].length);
+      this.complete(parseInt(m[1], 10), m[2]);
+    }
+  }
+
+  complete(code, cwd) {
+    this.busy = false;
+    const done = this.done; this.done = null;
+    this.pane.complete(code, done, cwd);
+  }
+
+  static shq(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
+
+  static interp(f, line) {
+    const m = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(line || '');
+    if (m) {
+      const isEnv = path.basename(m[1]) === 'env';
+      const name = path.basename(isEnv ? m[2] || '' : m[1]);
+      if (name && !/^(ba|z|k|da|a)?sh$/.test(name)) return isEnv ? `env ${BashBackend.shq(m[2])} ${f}` : `${BashBackend.shq(m[1])} ${f}`;
+    }
+    return `bash ${f}`;
+  }
+
+  dryRun(arg) {
+    const m = /^-env(?:\s+(.*))?$/i.exec(arg);
+    return { args: m ? m[1] : arg, mode: m ? 'env' : 'check' };
+  }
+
+  scriptLabel(mode) { return ({ check: 'dryrun', env: 'dryrun -env' })[mode] || 'run'; }
+}
+
+T = new Pane(
+  render,
+  menv,
+  (errs) => { S.msg = errs.length ? `${errs.length} error location(s) - :cn / :cp to jump` : ''; },
+  (message) => { S.msg = message; },
+);
+
+// The shell behind the pane and the filters: --shell=, :shell, the first file given, else the platform default.
+function paneShell() {
+  if (!T.shell) {
+    const order = IS_WIN ? [T.pwshBackend, T.bashBackend] : [T.bashBackend, T.pwshBackend];
+    T.setShell((order.find((backend) => backend.available()) || order[0]).name);
+  }
+  return T.backend;
+}
+
+function runFile(args, mode) {
+  if (!S.file) { S.msg = 'No file name (use :w name.ps1 or name.sh first)'; return; }
+  if (T.busy) { S.msg = 'A process is still running (focus the pane, Ctrl-C)'; return; }
+  const kind = fileKind();
+  const backend = kind ? T.backendFor(kind) : paneShell();
+  if (!backend.available()) { S.msg = (backend.name === 'bash' ? 'bash' : 'PowerShell (pwsh or powershell)') + ' not found on PATH'; return; }
+  if (S.dirty && !save(S.file)) return;
+  const spec = {
+    abs: path.resolve(S.file), args, shebangLine: S.lines[0] || '', env: menv(), cwd: T.cwd, mode,
+  };
+  T.open = true; T.partial = false;
+  T.lines.push(`${shortCwd()}$ ${backend.scriptLabel(mode)} ${S.file}${args && mode !== 'check' ? ' ' + args : ''}`);
+  T.runStart = T.lines.length;
+  T.errors.clear();
+  const started = backend.runScript(T, spec, mode);
+  if (backend.name === 'bash' && mode === 'env' && started) S.msg = 'DRY_RUN=1 is set - the script must honor it, otherwise it runs for real';
   if (mode === 'confirm') T.focus = true;   // answers to the prompts are typed in the pane
 }
 
 // :dryrun - PowerShell: [-WhatIf|-Confirm] [args]; bash: [-env] [args].
 function dryRun(arg) {
-  if ((fileKind() || paneShell()) === 'bash') {
-    const m = /^-env(?:\s+(.*))?$/i.exec(arg);
-    runFile(m ? m[1] : arg, m ? 'env' : 'check');
-  } else {
-    const m = /^-(whatif|confirm)(?:\s+(.*))?$/i.exec(arg);
-    runFile(m ? m[2] : arg, m && m[1].toLowerCase() === 'confirm' ? 'confirm' : 'whatif');
-  }
-}
-
-function whatIfSummary() {
-  const n = T.lines.slice(T.runStart || 0).filter((l) => /^What if:/i.test(l)).length;
-  T.lines.push(n
-    ? `[dry run finished: ${n} action(s) simulated, nothing was changed by those; native commands and .NET calls are not simulated]`
-    : '[dry run finished: no "What if:" lines seen - the script may not use cmdlets that support -WhatIf, so it may have no preview]');
-}
-
-// Error locations from the last run: bash "file: line N:", shellcheck -f gcc "file:N:C: severity:",
-// PowerShell "At file:N char:C".
-function scanErrors() {
-  if (T.runStart == null) return;
-  S.errs = [];
-  const seen = new Set();
-  for (const l of T.lines.slice(T.runStart)) {
-    let m = /^(.+?): line (\d+):/.exec(l), col = 0;
-    if (!m) { m = /^(.+?):(\d+):(\d+): (?:error|warning|note)/.exec(l); if (m) col = +m[3] - 1; }
-    if (!m) { m = /At (.+?):(\d+) char:(\d+)/.exec(l); if (m) col = +m[3] - 1; }
-    if (!m) continue;
-    const file = path.resolve(T.cwd, m[1]);
-    const key = file + ':' + m[2];
-    if (seen.has(key) || !fs.existsSync(file)) continue;
-    seen.add(key);
-    S.errs.push({ file, y: +m[2] - 1, x: Math.max(0, col) });
-  }
-  T.runStart = null; S.errI = -1;
-  S.msg = S.errs.length ? `${S.errs.length} error location(s) - :cn / :cp to jump` : '';
+  const backend = T.backendFor(fileKind() || paneShell().name);
+  const run = backend.dryRun(arg);
+  runFile(run.args, run.mode);
 }
 
 function sameFile(a, b) {
@@ -1039,48 +1140,15 @@ function sameFile(a, b) {
 }
 
 function errJump(d) {
-  if (!S.errs.length) { S.msg = 'No error locations'; return; }
-  S.errI = (S.errI + d + S.errs.length) % S.errs.length;
-  const e = S.errs[S.errI];
+  const e = T.errors.next(d);
+  if (!e) { S.msg = 'No error locations'; return; }
   if (!sameFile(e.file, S.file)) {
     if (!fs.existsSync(e.file)) { S.msg = 'Cannot open ' + e.file; return; }
     openFile(e.file);
   }
   S.cy = Math.min(e.y, S.lines.length - 1); S.cx = e.x;
   clamp(); S.want = S.cx;
-  S.msg = `error ${S.errI + 1}/${S.errs.length}`;
-}
-
-function termKey(k) {
-  switch (k) {
-    case 'ESC': T.focus = false; return;
-    case 'ENTER': {
-      const c = T.input; T.input = ''; T.cur = 0;
-      if (T.proc) { T.lines.push('> ' + c); try { T.proc.stdin.write(c + '\n'); } catch {} return; }
-      if (c.trim()) T.hist.push(c);
-      T.hi = T.hist.length;
-      termRun(c); return;
-    }
-    case 'BS': if (T.cur > 0) { T.input = T.input.slice(0, T.cur - 1) + T.input.slice(T.cur); T.cur--; } return;
-    case 'DEL': T.input = T.input.slice(0, T.cur) + T.input.slice(T.cur + 1); return;
-    case 'LEFT': T.cur = Math.max(0, T.cur - 1); return;
-    case 'RIGHT': T.cur = Math.min(T.input.length, T.cur + 1); return;
-    case 'HOME': case 'C-a': T.cur = 0; return;
-    case 'END': case 'C-e': T.cur = T.input.length; return;
-    case 'UP': if (T.hi > 0) { T.hi--; T.input = T.hist[T.hi]; T.cur = T.input.length; } return;
-    case 'DOWN':
-      if (T.hi < T.hist.length - 1) { T.hi++; T.input = T.hist[T.hi]; }
-      else { T.hi = T.hist.length; T.input = ''; }
-      T.cur = T.input.length; return;
-    case 'C-c': if (T.proc) killProc(); else { T.input = ''; T.cur = 0; } return;
-    case 'C-l': T.lines = []; return;
-    case 'C-u': T.input = T.input.slice(T.cur); T.cur = 0; return;
-    case 'TAB': T.input = T.input.slice(0, T.cur) + '  ' + T.input.slice(T.cur); T.cur += 2; return;
-    default:
-      if (k.length >= 1 && !/^[A-Z]{2,}$/.test(k) && !k.startsWith('C-')) {
-        T.input = T.input.slice(0, T.cur) + k + T.input.slice(T.cur); T.cur += k.length;
-      }
-  }
+  S.msg = `error ${T.errors.index + 1}/${T.errors.errs.length}`;
 }
 
 // ---------------------------------------------------------------- ex commands
@@ -1112,7 +1180,7 @@ function exCmd(c) {
   if (c[0] === '!') {
     const cmd = c.slice(1).trim();
     if (rp.has) { filterRange(rp.y1, rp.y2, cmd); return; }
-    T.open = true; T.focus = true; termRun(cmd); return;
+    T.open = true; T.focus = true; T.run(cmd); return;
   }
   const [name, ...rest] = c.split(/\s+/);
   const arg = rest.join(' ');
@@ -1159,7 +1227,7 @@ function exCmd(c) {
       return;
     case 'term': case 'terminal':
       T.open = true; T.focus = true;
-      if (arg) termRun(arg);
+      if (arg) T.run(arg);
       return;
     case 'termclose': case 'tclose':
       T.open = false; T.focus = false; return;
@@ -1174,9 +1242,9 @@ function exCmd(c) {
     case 'dryrun': case 'dry': dryRun(arg); return;
     case 'shell':
       if (arg === 'pwsh' || arg === 'bash') {
-        if (T.proc) { S.msg = 'A process is still running'; return; }
-        T.shell = arg; S.msg = 'pane shell: ' + arg;
-      } else S.msg = 'pane shell: ' + paneShell() + '  (:shell pwsh|bash)';
+        if (T.busy) { S.msg = 'A process is still running'; return; }
+        T.setShell(arg); S.msg = 'pane shell: ' + arg;
+      } else S.msg = 'pane shell: ' + paneShell().name + '  (:shell pwsh|bash)';
       return;
     case 'cn': errJump(1); return;
     case 'cp': errJump(-1); return;
@@ -1420,7 +1488,7 @@ function onKey(k) {
   if (S.hud && !(T.focus && T.open)) hudPush(k);   // pane keystrokes are never recorded
   if (k === 'F5' || k === 'F6') { if (S.mode === 'INSERT') { S.mode = 'NORMAL'; clamp(); } if (k === 'F6') dryRun(''); else runFile(''); return; }
   if (k === 'C-w') { if (T.open) T.focus = !T.focus; else S.msg = 'No terminal open (:term)'; return; }
-  if (T.focus && T.open) return termKey(k);
+  if (T.focus && T.open) return T.handleKey(k);
   if (k === 'C-q') { ctrlQ(); return; }
   if (k === 'C-s') { save(S.file); return; }
   switch (S.mode) {
@@ -1718,8 +1786,8 @@ let cleaned = false;
 function cleanup() {
   if (cleaned) return;
   cleaned = true;
-  try { if (T.proc) killProc(); } catch {}
-  try { if (SH.p) SH.p.kill('SIGKILL'); } catch {}
+  try { if (T.proc) T.interrupt(); } catch {}
+  T.bashBackend.dispose();
   try { out.write('\x1b[0m\x1b[?25h\x1b[?1049l'); } catch {}
   try { inp.setRawMode(false); } catch {}
 }
@@ -1728,9 +1796,9 @@ function start() {
   if (!inp.isTTY) { console.error('minivim needs an interactive terminal'); process.exit(1); }
   const args = process.argv.slice(2);
   const sh = args.find((a) => /^--shell=(bash|pwsh)$/.test(a));
-  if (sh) T.shell = sh.slice(8);
+  if (sh) T.setShell(sh.slice(8));
   const files = args.filter((a) => !a.startsWith('--'));
-  if (files.length) { load(files[0]); if (!T.shell) T.shell = fileKind(); for (const f of files.slice(1)) openFile(f); bufGo(0); }
+  if (files.length) { load(files[0]); if (!T.shell) T.setShell(fileKind()); for (const f of files.slice(1)) openFile(f); bufGo(0); }
   S.hint = 'Ctrl-Q to quit';
   const hintTimer = setTimeout(() => { S.hint = ''; render(); }, 5000);   // single one-shot timer
   if (hintTimer.unref) hintTimer.unref();
