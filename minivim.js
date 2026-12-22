@@ -1370,7 +1370,7 @@ class Renderer {
   if (S.cx >= S.left + tw) S.left = S.cx - tw + 1;
 
   const rows = [];
-  if (bl) rows.push(this.bufLine(C));
+  if (bl) rows.push(this.bufLine(C, editor));
   const kind = editor.fileKind();
   const syn = S.syn === null ? !!kind : S.syn;
   const Highlighter = kind === 'bash' ? ShellHighlighter : PowerShellHighlighter;
@@ -1414,7 +1414,7 @@ class Renderer {
   this.out.write('\x1b[?25l\x1b[H' + rows.map((r) => r + '\x1b[K').join('\r\n') + `\x1b[${cr};${Math.max(1, cc)}H\x1b[?25h`);
   }
 
-  bufLine(C) {
+  bufLine(C, editor) {
     const entries = editor.workspace.list();
     const items = entries.map((_, i) => ({ t: ` ${i + 1}:${editor.bufName(i)}${editor.bufDirty(i) ? '+' : ''} `, cur: i === editor.workspace.currentIndex() }));
     const width = (a, b) => items.slice(a, b + 1).reduce((n, it) => n + it.t.length, 0);
